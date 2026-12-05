@@ -1,0 +1,5 @@
+web/dist/
+__pycache__/
+.DS_Store
+*.log
+brick/mkplay/libs/

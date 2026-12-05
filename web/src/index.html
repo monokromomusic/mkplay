@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>MKPLAY __VERSION__</title>
+<style>
+@font-face { font-family: 'Rubik'; font-weight: 500; src: url(data:font/woff;base64,__RUBIK_M__) format('woff'); }
+@font-face { font-family: 'Rubik'; font-weight: 700; src: url(data:font/woff;base64,__RUBIK_B__) format('woff'); }
+@font-face { font-family: 'Righteous'; font-weight: 400; src: url(data:font/woff;base64,__RIGHTEOUS__) format('woff'); }
+* { margin: 0; padding: 0; box-sizing: border-box; }
+html, body { background: #111; color: #fff; height: 100%; font-family: 'Rubik', sans-serif; font-weight: 500; }
+body { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; padding: 16px; }
+#scr { width: min(calc(100vw - 32px), calc((100vh - 110px) * 4 / 3)); aspect-ratio: 4 / 3; background: #000; border-radius: 10px; display: block; image-rendering: auto; box-shadow: 0 0 0 1px #222; }
+.keys { font-size: 12px; color: #888; display: flex; flex-wrap: wrap; gap: 6px 14px; justify-content: center; max-width: 1024px; }
+.keys b { color: #FEDF08; font-weight: 700; }
+#files { display: none; }
+</style>
+</head>
+<body>
+<canvas id="scr" width="1024" height="768"></canvas>
+<div class="keys">
+  <span><b>Cruceta</b> flechas / WASD</span>
+  <span><b>A</b> L</span><span><b>B</b> K</span><span><b>X</b> I</span><span><b>Y</b> J</span>
+  <span><b>L1</b> Q</span><span><b>L2</b> 1</span><span><b>R1</b> O</span><span><b>R2</b> 0</span>
+  <span><b>SELECT / SHIFT</b> Shift o Tab</span><span><b>START</b> Enter o Espacio</span>
+  <span>· también funciona con un control USB/Bluetooth</span>
+</div>
+<input type="file" id="files" accept="audio/*,.mp3,.wav,.aif,.aiff,.flac,.m4a" multiple>
+<script type="text/plain" id="img-face">data:image/png;base64,__FACE__</script>
+<script type="text/plain" id="img-logo">data:image/png;base64,__LOGO__</script>
+<script type="text/plain" id="src-worklet">
+__WORKLET__
+</script>
+<script type="text/plain" id="src-worker">
+__WORKER__
+</script>
+<script>
+__ANALYSIS__
+__CORE__
+</script>
+<script>
+__APP__
+</script>
+</body>
+</html>

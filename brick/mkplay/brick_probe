@@ -1,0 +1,103 @@
+#!/bin/sh
+# MKPLAY — Brick probe. Reports what Knulli on this device has for the port.
+# Run over SSH:  sh /userdata/roms/ports/mkplay/brick_probe
+# Output is also saved to mkplay_probe.txt next to this script.
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+OUT="$HERE/mkplay_probe.txt"
+
+{
+echo "=== MKPLAY BRICK PROBE  $(date) ==="
+echo
+echo "--- system ---"
+uname -a
+cat /etc/os-release 2>/dev/null | head -5
+cat /usr/share/batocera/batocera.version 2>/dev/null
+echo "glibc: $(ldd --version 2>&1 | head -1)"
+echo "cpu: $(grep -m1 -i 'model name\|Hardware' /proc/cpuinfo) cores=$(grep -c ^processor /proc/cpuinfo)"
+free -m | head -2
+
+echo
+echo "--- python ---"
+for p in python3 python; do command -v $p && $p --version 2>&1; done
+python3 - <<'EOF' 2>&1
+import sys
+print("exe:", sys.executable, "| platform:", sys.platform)
+for m in ("numpy", "pygame", "pygame._sdl2.audio", "sdl2", "evdev"):
+    try:
+        mod = __import__(m, fromlist=["x"])
+        print(f"  OK   {m:20s}", getattr(mod, "__version__", getattr(getattr(mod, "version", None), "ver", "")))
+    except Exception as e:
+        print(f"  MISS {m:20s} {e}")
+try:
+    import pygame
+    print("  pygame SDL:", pygame.get_sdl_version())
+except Exception:
+    pass
+EOF
+
+echo
+echo "--- pip ---"
+python3 -m pip --version 2>&1 | head -1
+
+echo
+echo "--- ffmpeg ---"
+command -v ffmpeg && ffmpeg -version 2>&1 | head -1
+command -v ffprobe
+
+echo
+echo "--- SDL2 libs ---"
+ls /usr/lib/libSDL2* /usr/lib/*/libSDL2* 2>/dev/null
+env | grep -i '^SDL_' 2>/dev/null
+
+echo
+echo "--- display ---"
+cat /sys/class/graphics/fb0/virtual_size 2>/dev/null && echo " (fb0)"
+ls /dev/dri 2>/dev/null
+
+echo
+echo "--- audio ---"
+cat /proc/asound/cards 2>/dev/null
+aplay -l 2>/dev/null | head -20
+command -v pactl >/dev/null && pactl info 2>/dev/null | grep -i 'server\|sink'
+
+echo
+echo "--- input ---"
+grep -E '^N: Name' /proc/bus/input/devices 2>/dev/null
+
+echo
+echo "--- folders ---"
+for d in /userdata/music /userdata/roms/music /userdata/roms/ports; do
+  [ -d "$d" ] && echo "$d  ($(ls "$d" 2>/dev/null | wc -l) items)"
+done
+df -h /userdata 2>/dev/null | tail -1
+
+echo
+echo "--- pygame display/audio/joystick test (5 s max) ---"
+for drv in "" kmsdrm; do
+  SDL_VIDEODRIVER=$drv timeout 5 python3 - <<'EOF' 2>&1 | tail -6
+import os
+os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
+try:
+    import pygame
+    pygame.init()
+    print("video driver:", os.environ.get("SDL_VIDEODRIVER") or "(default)", end=" -> ")
+    s = pygame.display.set_mode((0, 0), pygame.FULLSCREEN)
+    print("OK", s.get_size(), pygame.display.get_driver())
+    from pygame._sdl2 import audio
+    print("audio devices:", audio.get_audio_device_names(False))
+    pygame.joystick.init()
+    for i in range(pygame.joystick.get_count()):
+        j = pygame.joystick.Joystick(i); j.init()
+        print(f"joy {i}: {j.get_name()} buttons={j.get_numbuttons()} hats={j.get_numhats()} axes={j.get_numaxes()}")
+    pygame.quit()
+except Exception as e:
+    print("FAIL:", e)
+EOF
+done
+echo
+echo "=== END ==="
+} 2>&1 | tee "$OUT"
+
+echo
+echo "Saved to $OUT"
