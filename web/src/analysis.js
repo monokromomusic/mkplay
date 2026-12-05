@@ -203,7 +203,8 @@ const MKA = (() => {
     for (const p of pts) if (p.s >= 0.3 * med) { kFirst = p.k; break; }
     if (kFirst == null) kFirst = use[0].k;
     let first = f.a + f.b * kFirst;
-    while (first < 0) first += f.b;
+    // si la rola arranca justo en el golpe (o 1-2 ms adentro), el primer beat se queda ahí, no brinca al siguiente
+    while (first < -0.05) first += f.b;
     return { bpm: Math.round(bpmFit * 10000) / 10000, first, rms: r0, n: use.length };
   }
 

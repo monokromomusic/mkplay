@@ -24,7 +24,7 @@ function track(bpm, start, introBeats, secs) {
     }
     x[i] = s;
   }
-  for (let k = introBeats; start + k * T < secs; k++) kicks.push(start + k * T);
+  for (let k = introBeats; start + k * T < secs; k++) if (start + k * T > -0.01) kicks.push(start + k * T);
   return { x, kicks };
 }
 function envOf(x) {
@@ -35,7 +35,7 @@ function envOf(x) {
 function to12k(x) { const n = Math.floor(x.length / 4), y = new Float32Array(n); for (let i = 0; i < n; i++) y[i] = (x[4 * i] + x[4 * i + 1] + x[4 * i + 2] + x[4 * i + 3]) / 4; return y; }
 
 let fails = 0;
-for (const [bpm, start, intro] of [[124, 0, 0], [124, 0.437, 0], [122.5, 1.21, 16], [123.37, 0.05, 32], [126, 3.3, 8], [118, 0.0123, 0], [128, 0.25, 64]]) {
+for (const [bpm, start, intro] of [[124, 0, 0], [123, -0.002, 0], [123, -0.0005, 0], [124, 0.437, 0], [122.5, 1.21, 16], [123.37, 0.05, 32], [126, 3.3, 8], [118, 0.0123, 0], [128, 0.25, 64]]) {
   const secs = 150, { x, kicks } = track(bpm, start, intro, secs);
   const r = MKA.bpm(to12k(x), 12000, { env: envOf(x), envRate: ENV });
   const T = 60 / r.bpm;

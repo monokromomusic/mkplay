@@ -2,14 +2,16 @@
 import asyncio, sys, json
 from playwright.async_api import async_playwright
 URL = 'file://' + sys.argv[1]
-FIRST = 6.327735186836346; T = 60 / 123.37
+WAV = sys.argv[2] if len(sys.argv) > 2 else '/tmp/music/Prueba - Grid.wav'
+FIRST = float(sys.argv[3]) if len(sys.argv) > 3 else 6.327735186836346
+T = 60 / (float(sys.argv[4]) if len(sys.argv) > 4 else 123.37)
 async def main():
     async with async_playwright() as p:
         b = await p.chromium.launch(executable_path='/usr/bin/google-chrome', args=['--autoplay-policy=no-user-gesture-required'])
         pg = await b.new_page(); errs = []
         pg.on('pageerror', lambda e: errs.append(str(e)))
         await pg.goto(URL); await pg.wait_for_timeout(600); await pg.keyboard.press('Enter'); await pg.wait_for_timeout(400)
-        await pg.set_input_files('#files', ['/tmp/music/Prueba - Grid.wav']); await pg.wait_for_timeout(300)
+        await pg.set_input_files('#files', [WAV]); await pg.wait_for_timeout(300)
         await pg.evaluate("MK.loadTrack(MK.st.lib[0])"); await pg.wait_for_timeout(3500)
         r = await pg.evaluate("({bpm: MK.st.track.bpmRaw, off: MK.st.track.offset, cue: MK.st.cue})")
         out = {'bpm': r['bpm'], 'primer_beat_error_ms': (r['off'] - FIRST) * 1000, 'cue_en_primer_golpe_ms': (r['cue'] - FIRST) * 1000}
@@ -30,7 +32,7 @@ async def main():
         await pg.evaluate("seek(20)"); await pg.wait_for_timeout(200)
         await pg.keyboard.press('j'); await pg.wait_for_timeout(300)
         out['parado_reinicia_pos'] = await pg.evaluate('MK.posNow()')
-        await pg.evaluate(f"seek({FIRST - 1.2})"); await pg.wait_for_timeout(300)
+        await pg.evaluate(f"seek({max(0, FIRST - 1.2)})"); await pg.wait_for_timeout(300)
         await pg.locator('#scr').screenshot(path='/tmp/shots/grid.png')
         print(json.dumps(out, indent=1)); print('errores', errs)
         await b.close()

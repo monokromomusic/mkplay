@@ -4,7 +4,7 @@
 //  Diseño: el mismo sistema de AcidGen (512×384 lógicos a 2x = 1024×768)
 //  para que la pantalla se pueda portar 1:1 a la Brick.
 // ═══════════════════════════════════════════════════════════════════
-const VERSION = '0.4.0', PHASE = 'alpha';
+const VERSION = '0.4.1', PHASE = 'alpha';
 const LW = 512, LH = 384, S = 2;
 const YEL = '#FEDF08', INK = '#000000', PAPER = '#FFFFFF';
 const F = {
@@ -48,7 +48,7 @@ function logo(cx, y, w, ink) { const im = ink ? IMG.logoK : IMG.logo; const h = 
 
 // ───────────────────────── ajustes ─────────────────────────
 const DEFAULTS = {
-  pitchRange: 8, pitchStep: 0.05, bendAmt: 4, hotGate: false, quantize: true, keyStyle: 'openkey',
+  pitchRange: 8, pitchStep: 0.05, bendAmt: 4, hotGate: false, quantize: true, keyStyle: 'camelot',
   bpmRange: 'auto', timeMode: 'restante', autoCue: true,
 };
 const store = {
@@ -56,6 +56,7 @@ const store = {
   set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { } },
 };
 const cfg = Object.assign({}, DEFAULTS, store.get('mk.cfg', {}));
+if (!(cfg.v >= 2)) { cfg.keyStyle = 'camelot'; cfg.v = 2; }   // 0.4.1: Camelot de entrada
 const saveCfg = () => store.set('mk.cfg', cfg);
 
 // ───────────────────────── estado ─────────────────────────
@@ -166,7 +167,7 @@ function addFiles(files) {
   return n;
 }
 async function decode(file) { const ab = await file.arrayBuffer(); return await AC.decodeAudioData(ab); }
-const ANALYSIS_V = 2, ENV_RATE = 2000;
+const ANALYSIS_V = 3, ENV_RATE = 2000;
 function peakEnv(buf) {   // pico cada 0.5 ms: lo mismo que dibuja la onda, para que el grid caiga en el golpe que ves
   const L = buf.getChannelData(0), R = buf.numberOfChannels > 1 ? buf.getChannelData(1) : L;
   const B = buf.sampleRate / ENV_RATE, n = Math.floor(L.length / B), e = new Float32Array(n);
@@ -192,7 +193,7 @@ async function analyzeBuffer(buf) {
   });
 }
 function saveTrackMeta(it) {
-  store.set(trackKey(it), { bpmRaw: it.bpmRaw, key: it.key, offset: it.offset, cue: it.cue, hot: it.hot, av: it.analyzed ? ANALYSIS_V : 0 });
+  store.set(trackKey(it), { bpmRaw: it.bpmRaw, key: it.key, offset: it.offset, cue: it.cue, cueManual: !!it.cueManual, hot: it.hot, av: it.analyzed ? ANALYSIS_V : 0 });
 }
 let analyzing = false;
 async function queueAnalysis() {
@@ -238,7 +239,9 @@ async function loadTrack(it) {
     bpmRaw: it.bpmRaw || null, key: it.key != null ? it.key : null, offset: it.offset != null ? it.offset : null,
     bpmTap: null, analyzing: !it.analyzed,
   };
-  st.cue = meta.cue != null ? meta.cue : (cfg.autoCue ? (it.offset != null && it.analyzed ? it.offset : first) : 0);
+  // el CUE guardado solo se respeta si tú lo pusiste; si fue automático se recalcula con el grid nuevo
+  st.cueManual = !!(meta.cueManual && meta.cue != null);
+  st.cue = st.cueManual ? meta.cue : (cfg.autoCue ? (it.offset != null && it.analyzed ? Math.max(0, it.offset) : first) : 0);
   st.hot = Array.isArray(meta.hot) ? meta.hot.slice(0, 4).concat([null, null, null, null]).slice(0, 4) : [null, null, null, null];
   const Lc = L.slice(), Rc = R === L ? Lc : R.slice();
   node.port.postMessage({ cmd: 'load', L: Lc, R: Rc }, Rc === Lc ? [Lc.buffer] : [Lc.buffer, Rc.buffer]);
@@ -254,7 +257,7 @@ async function loadTrack(it) {
       Object.assign(it, { bpmRaw: r.bpm, key: r.key, offset: r.offset, analyzed: true });
       if (st.track && st.track.item === it) {
         Object.assign(st.track, { bpmRaw: r.bpm, key: r.key, offset: r.offset, analyzing: false });
-        if (cfg.autoCue && meta.cue == null) { st.cue = r.offset != null ? r.offset : first; if (!st.playing) seek(st.cue); }
+        if (cfg.autoCue && !st.cueManual) { st.cue = r.offset != null ? Math.max(0, r.offset) : first; if (!st.playing) seek(st.cue); }
       }
       const old = store.get(trackKey(it), {}); store.set(trackKey(it), Object.assign(old, { bpmRaw: r.bpm, key: r.key, offset: r.offset, av: ANALYSIS_V }));
     } catch (e) { if (st.track) st.track.analyzing = false; }
@@ -262,7 +265,7 @@ async function loadTrack(it) {
   }
   queueAnalysis();
 }
-function persistCues() { if (!st.track) return; const it = st.track.item; it.cue = st.cue; it.hot = st.hot; saveTrackMeta(Object.assign(it, { bpmRaw: st.track.bpmRaw, key: st.track.key, offset: st.track.offset })); }
+function persistCues() { if (!st.track) return; const it = st.track.item; it.cue = st.cue; it.cueManual = st.cueManual; it.hot = st.hot; saveTrackMeta(Object.assign(it, { bpmRaw: st.track.bpmRaw, key: st.track.key, offset: st.track.offset })); }
 
 // ───────────────────────── funciones del deck ─────────────────────────
 function cuePress() {
@@ -271,7 +274,7 @@ function cuePress() {
   const p = posNow(st.pressT);
   if (st.playing) { seek(st.cue); pause(); return; }
   if (Math.abs(p - st.cue) < 0.04) { st.cuePreview = true; play(); return; }
-  st.cue = Q(p); seek(st.cue); persistCues(); toast('CUE aquí');
+  st.cue = Q(p); st.cueManual = true; seek(st.cue); persistCues(); toast('CUE aquí');
 }
 function cueRelease() { if (st.cuePreview) { st.cuePreview = false; pause(); seek(st.cue); } }
 
@@ -328,7 +331,7 @@ function toggleKeylock() { st.keylock = !st.keylock; deck('keylock', { v: st.key
 function toggleReverse() { if (!st.track) return; st.reverse = !st.reverse; deck('dir', { v: st.reverse ? -1 : 1 }); popBtn('X'); toast(st.reverse ? 'Reversa' : 'Hacia adelante'); }
 // reinicio: regresa al inicio de la rola (al primer golpe si el CUE automático está prendido).
 // Parado: al toque. Sonando: hay que mantener Y medio segundo, para no reiniciar sin querer.
-function startPoint() { const t = st.track; if (!t) return 0; if (!cfg.autoCue) return 0; return t.offset != null ? t.offset : t.first; }
+function startPoint() { const t = st.track; if (!t) return 0; if (!cfg.autoCue) return 0; return t.offset != null ? Math.max(0, t.offset) : t.first; }
 function restart() {
   if (!st.track) return;
   if (st.loop.on) { st.loop.on = false; deck('loop', { on: false, a: 0, b: 0 }); }
@@ -522,7 +525,7 @@ const SETTINGS = [
   { k: 'bendAmt', name: 'Fuerza del empujón', vals: [2, 4, 8], fmt: v => '±' + v + ' %', desc: 'Qué tan fuerte empujan ← → para emparejar los beats a mano (como tocar el plato).' },
   { k: 'hotGate', name: 'Hotcues', vals: [false, true], fmt: v => v ? 'Con gate' : 'Sin gate', desc: 'Sin gate: el hotcue salta y sigue sonando. Con gate: suena solo mientras lo mantienes y al soltar regresa al punto.' },
   { k: 'quantize', name: 'Cuantizar', vals: [true, false], fmt: onoff, desc: 'El CUE, los hotcues, los loops y los saltos caen justo en el beat y no se pierde el ritmo.' },
-  { k: 'keyStyle', name: 'Notación de key', vals: ['openkey', 'camelot', 'clasica'], fmt: v => ({ openkey: 'Open Key (1m)', camelot: 'Camelot (8A)', clasica: 'Clásica (Am)' })[v], desc: 'Open Key: números vecinos mezclan bien (5m con 4m, 6m y 5d). Camelot es lo mismo con otros números.' },
+  { k: 'keyStyle', name: 'Mostrar key como', vals: ['camelot', 'clasica', 'openkey'], fmt: v => ({ camelot: 'Camelot (10A)', clasica: 'Key (Bm)', openkey: 'Open Key (3m)' })[v], desc: 'Camelot: números vecinos mezclan bien (10A con 9A, 11A y 10B). Key: la nota y si es mayor o menor. Lo que no elijas sale chiquito abajo.' },
   { k: 'bpmRange', name: 'Rango de BPM', vals: ['auto', '60-120', '70-140', '80-160', '90-180'], fmt: v => v === 'auto' ? 'Automático' : v.replace('-', '–'), desc: 'Si una rola sale al doble o a la mitad, elige el rango de tu género. House 80–160, lo-fi y hip-hop 60–120.' },
   { k: 'timeMode', name: 'Tiempo', vals: ['restante', 'transcurrido'], fmt: v => v === 'restante' ? 'Restante' : 'Transcurrido', desc: 'Qué reloj ves en grande: lo que falta para que acabe la rola o lo que lleva.' },
   { k: 'autoCue', name: 'CUE automático', vals: [true, false], fmt: onoff, desc: 'Al cargar una rola, el CUE se pone en el primer golpe (el primer punto amarillo del grid). INICIO (Y) también regresa ahí.' },
@@ -597,16 +600,17 @@ function drawDeck() {
   txt(F.BIG, 12, 64, main, t ? PAPER : PAPER, t ? 1 : 0.3);
   txt(F.DISP, 16 + tw(F.BIG, main), 75, '.' + d, PAPER, t ? 0.5 : 0.2);
 
-  // ── tarjeta de KEY ──
-  const kx = 196, ky = 56, kw = 120, kh = 46;
-  rrect(kx, ky, kw, kh, 14, YEL);
-  if (!t) { txtC(F.DISP, LW / 2, ky + 6, '--', INK, 0.5); txtC(F.SMALL, LW / 2, ky + 30, 'key', INK, 0.6); }
-  else if (t.key == null) { txtC(F.DISP, LW / 2, ky + 6, t.analyzing ? '···' : '--', INK, 0.6); txtC(F.SMALL, LW / 2, ky + 30, t.analyzing ? 'escuchando la rola…' : 'sin key', INK, 0.7); }
-  else {
+  // ── key (centro, mismo peso que el tiempo y el pitch) ──
+  txtC(F.SMALL, LW / 2, 54, 'key', PAPER, 0.55);
+  if (!t || t.key == null) {
+    txtC(F.DISP, LW / 2, 64, t && t.analyzing ? '···' : '--', PAPER, 0.35);
+    txtC(F.SMALL, LW / 2, 88, t && t.analyzing ? 'escuchando la rola…' : '', PAPER, 0.5);
+  } else {
     const semis = st.keylock ? 0 : Math.round(12 * Math.log2(rate()));
     const k = MKA.transpose(t.key, semis);
-    txtC(F.DISP, LW / 2, ky + 5, keyText(k), INK);
-    txtC(F.SMALL, LW / 2, ky + 30, MKA.longName(k) + (semis ? (semis > 0 ? '  (+' : '  (') + semis + ' st)' : ''), INK, 0.75);
+    const sub = cfg.keyStyle === 'clasica' ? MKA.notation(k, 'camelot') : MKA.longName(k);
+    txtC(F.DISP, LW / 2, 64, keyText(k), YEL);
+    txtC(F.SMALL, LW / 2, 88, sub + (semis ? (semis > 0 ? '  (+' : '  (') + semis + ' st)' : ''), PAPER, 0.7);
   }
 
   // ── pitch ──
@@ -626,12 +630,12 @@ function drawDeck() {
 
   // ── estado (pastillas) ──
   let x = 14; const py = 108;
-  // contador del compás (1 2 3 4), como en un CDJ
+  if (cfg.quantize) x += pill(x, py, 'Q', true) + 5;
+  // contador del compás (1 2 3 4), como en un CDJ, al centro
   const bi = t && beatLen() && t.offset != null ? beatIdx(p) : -1;
   const bb = bi >= -0.02 ? Math.floor(bi + 0.02) % 4 : -1;
-  for (let i = 0; i < 4; i++) rrect(x + i * 15, py + 4, 12, 7, 2, i === bb ? YEL : PAPER, i === bb ? 1 : 0.18);
-  x += 4 * 15 + 8;
-  if (cfg.quantize) x += pill(x, py, 'Q', true) + 5;
+  const cw = 18, cg = 5, cx0 = LW / 2 - (4 * cw + 3 * cg) / 2;
+  for (let i = 0; i < 4; i++) rrect(cx0 + i * (cw + cg), py + 4, cw, 7, 2, i === bb ? YEL : PAPER, i === bb ? 1 : 0.18);
 
   drawWave(t, p);
   drawOverview(t, p);

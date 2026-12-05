@@ -4,7 +4,7 @@
 <p align="center"><b>Un deck de bolsillo. Dos Bricks son dos CDJs. Hecho para jugar.</b><br>
 Reproductor DJ de un solo deck para la TrimUI Brick, por <a href="https://github.com/monokromomusic">Monokromo</a>.</p>
 
-<p align="center"><a href="https://monokromomusic.github.io/mkplay/"><b>▶ Pruébalo en tu navegador</b></a> · versión 0.4.0 alpha</p>
+<p align="center"><a href="https://monokromomusic.github.io/mkplay/"><b>▶ Pruébalo en tu navegador</b></a> · versión 0.4.1 alpha</p>
 
 ---
 
@@ -26,7 +26,7 @@ También puedes descargar [`docs/index.html`](docs/index.html) y abrirlo con dob
 ## Qué hace
 
 - **Key lock de verdad** (time-stretch WSOLA): cambias la velocidad y el tono se queda igual. Sin key lock, modo vinilo.
-- **BPM con decimales y grid pegado a los golpes**: el primer beat del grid es el primer golpe de la rola y cada línea cae en el ataque del golpe (en pruebas, a menos de 1 ms). **Key** en Open Key, Camelot o clásica, con corrección de afinación para discos que no están en 440. La key se mueve si cambias el pitch sin key lock.
+- **BPM con decimales y grid pegado a los golpes**: el primer beat del grid es el primer golpe de la rola y cada línea cae en el ataque del golpe (en pruebas, a menos de 1 ms). **Key** en Camelot (o en nota, o Open Key), con corrección de afinación para discos que no están en 440. La key se mueve si cambias el pitch sin key lock.
 - **CUE estilo CDJ**, 4 **hotcues** (con o sin gate), **loops** de 1/4 a 32 beats, **salto de beats**, **reversa**, **pitch bend**, **tap tempo**.
 - **Cuantizar**: el CUE, los hotcues, los loops y los saltos caen en el golpe.
 - **INICIO**: regresa al primer golpe de la rola (si está sonando, hay que mantener el botón para no reiniciar sin querer).
