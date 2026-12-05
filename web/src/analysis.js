@@ -138,14 +138,73 @@ const MKA = (() => {
     for (let off = 0; off < beatF; off += 0.5) { const e = comb(off); if (e > bestE) { bestE = e; bestOff = off; } }
     for (let off = bestOff - 0.5; off <= bestOff + 0.5; off += 0.1) { const e = comb(off); if (e > bestE) { bestE = e; bestOff = off; } }
     if (bestOff < 0) bestOff += beatF;
-    // 5) el "1" del compás: el tiempo (de 4) con más bajo/bombo acentuado
-    const acc = [0, 0, 0, 0];
-    for (let k = 0; ; k++) { const t = bestOff + k * beatF; if (t >= n - 1) break; const i = Math.round(t); if (i >= 0) acc[k % 4] += oL[i]; }
-    let down = 0; for (let j = 1; j < 4; j++) if (acc[j] > acc[down] * 1.04) down = j;
-    let first = bestOff + down * beatF;
-    while (first - 4 * beatF >= 0) first -= 4 * beatF;
-    const conf = Math.min(1, fv / (sc[bi] / nw * (n / W) + 1e-9));
-    return { bpm: Math.round(result * 100) / 100, offset: (first + 0.5) / fps, beatOffset: (bestOff + 0.5) / fps, conf };
+    const coarse = { bpm: result, offset: (bestOff + 0.5) / fps };
+    // 5) grid fino sobre los golpes reales (envolvente de picos a 0.5 ms, la misma que se ve en la onda)
+    const g = opts.env ? grid(opts.env, opts.envRate, result, coarse.offset) : null;
+    if (g) return { bpm: g.bpm, offset: g.first, gridRms: g.rms, gridHits: g.n, coarseBpm: result };
+    return { bpm: result, offset: coarse.offset, coarseBpm: result };
+  }
+
+  // Cada beat del grid busca su golpe en ±40 ms: el inicio del ataque (donde la onda brinca).
+  // Con todos los golpes se ajusta una recta tiempo = inicio + beat × periodo (BPM exacto y fase exacta).
+  // El primer beat del grid = el primer golpe claro de la rola.
+  function grid(env, rate, bpm, off0) {
+    const n = env.length, T0 = 60 / bpm, W = Math.round(0.04 * rate), F = Math.round(0.01 * rate), R = Math.max(2, Math.round(0.003 * rate));
+    const pts = [];
+    for (let k = Math.ceil(-off0 / T0); ; k++) {
+      const tk = off0 + k * T0, c = Math.round(tk * rate);
+      if (c + W + F >= n) break;
+      if (c + W < 0) continue;
+      // donde más sube la envolvente (antes del inicio de la rola cuenta como silencio)
+      const at = j => j < 0 ? 0 : env[j];
+      let ir = -1, best = 0;
+      for (let i = Math.max(0, c - W); i <= c + W; i++) {
+        let mn = at(i - 1); for (let j = i - R; j < i; j++) if (at(j) < mn) mn = at(j);
+        const rise = env[i] - mn;
+        if (rise > best) { best = rise; ir = i; }
+      }
+      if (ir < 0) continue;
+      let floor = Infinity, peak = 0;
+      for (let j = ir - F; j < ir; j++) if (at(j) < floor) floor = at(j);
+      for (let j = ir; j <= ir + F; j++) if (env[j] > peak) peak = env[j];
+      const thr = floor + 0.25 * (peak - floor);
+      let ja = ir;
+      for (let j = Math.max(0, ir - F); j <= ir; j++) if (env[j] >= thr) { ja = j; break; }
+      const fr = env[ja] > at(ja - 1) ? (thr - at(ja - 1)) / (env[ja] - at(ja - 1)) : 1;
+      pts.push({ k, t: (ja - 1 + Math.min(1, Math.max(0, fr))) / rate, s: peak - floor });
+    }
+    if (pts.length < 8) return null;
+    const ss = pts.map(p => p.s).sort((a, b) => a - b), med = ss[ss.length >> 1];
+    let use = pts.filter(p => p.s >= 0.5 * med);
+    const fit = arr => {
+      let sk = 0, st = 0, skk = 0, skt = 0; const m = arr.length;
+      for (const p of arr) { sk += p.k; st += p.t; skk += p.k * p.k; skt += p.k * p.t; }
+      const b = (m * skt - sk * st) / (m * skk - sk * sk), a = (st - b * sk) / m;
+      return { a, b };
+    };
+    let f = fit(use);
+    for (let it = 0; it < 3; it++) {
+      const keep = use.filter(p => Math.abs(p.t - (f.a + f.b * p.k)) < 0.006);
+      if (keep.length < 8) break;
+      use = keep; f = fit(use);
+    }
+    const rms = arr => Math.sqrt(arr.reduce((q, p) => { const r = p.t - (f.a + f.b * p.k); return q + r * r; }, 0) / arr.length);
+    let bpmFit = 60 / f.b, r0 = rms(use);
+    // si el BPM entero alinea igual de bien, se queda entero
+    const bi = Math.round(bpmFit * 100) / 100, bInt = Math.round(bpmFit);
+    for (const cand of [bInt, Math.round(bpmFit * 2) / 2]) {
+      if (Math.abs(cand - bpmFit) > 0.03) continue;
+      const Tb = 60 / cand, ds = use.map(p => p.t - p.k * Tb).sort((a, b) => a - b), a2 = ds[ds.length >> 1];
+      const r2 = Math.sqrt(use.reduce((q, p) => { const r = p.t - (a2 + Tb * p.k); return q + r * r; }, 0) / use.length);
+      if (r2 <= r0 + 0.0007) { f = { a: a2, b: Tb }; bpmFit = cand; r0 = r2; break; }
+    }
+    // primer golpe claro (el primero que se ve en la onda)
+    let kFirst = null;
+    for (const p of pts) if (p.s >= 0.3 * med) { kFirst = p.k; break; }
+    if (kFirst == null) kFirst = use[0].k;
+    let first = f.a + f.b * kFirst;
+    while (first < 0) first += f.b;
+    return { bpm: Math.round(bpmFit * 10000) / 10000, first, rms: r0, n: use.length };
   }
 
   // ───────────── KEY ─────────────

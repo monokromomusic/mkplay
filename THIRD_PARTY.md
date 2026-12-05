@@ -11,5 +11,4 @@ y en https://openfontlicense.org.
 
 ## Dependencias que no vienen en el repo
 
-- **aalink** (puente de Ableton Link, `web/link_bridge.py`): se instala aparte con pip; licencia GPL-3.0.
 - **numpy** y **pygame** (port de la Brick): se instalan aparte en la consola.

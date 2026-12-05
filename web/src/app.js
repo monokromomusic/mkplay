@@ -4,7 +4,7 @@
 //  Diseño: el mismo sistema de AcidGen (512×384 lógicos a 2x = 1024×768)
 //  para que la pantalla se pueda portar 1:1 a la Brick.
 // ═══════════════════════════════════════════════════════════════════
-const VERSION = '0.3.0', PHASE = 'alpha';
+const VERSION = '0.4.0', PHASE = 'alpha';
 const LW = 512, LH = 384, S = 2;
 const YEL = '#FEDF08', INK = '#000000', PAPER = '#FFFFFF';
 const F = {
@@ -50,8 +50,6 @@ function logo(cx, y, w, ink) { const im = ink ? IMG.logoK : IMG.logo; const h = 
 const DEFAULTS = {
   pitchRange: 8, pitchStep: 0.05, bendAmt: 4, hotGate: false, quantize: true, keyStyle: 'openkey',
   bpmRange: 'auto', timeMode: 'restante', autoCue: true,
-  midiIn: '', midiInTransport: true, midiOut: '', midiOutTransport: true,
-  link: false, linkUrl: 'ws://localhost:17000',
 };
 const store = {
   get(k, d) { try { const v = localStorage.getItem(k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } },
@@ -67,9 +65,9 @@ const ZOOMS = [2, 4, 8, 16, 32];
 const st = {
   screen: 'deck', sub: null, splash: true, splashT: 0, started: false,
   track: null, lib: [], libSel: 0, setSel: 0,
-  playing: false, pitch: 0, keylock: true, reverse: false, sync: false,
+  playing: false, pitch: 0, keylock: true, reverse: false,
   cue: 0, hot: [null, null, null, null], loop: { on: false, a: 0, b: 0 }, loopIdx: 4,
-  zoom: 2, bend: 1, nudge: 1, cuePreview: false, gate: -1,
+  zoom: 2, bend: 1, cuePreview: false, gate: -1, pressT: 0,
   tapTimes: [], toast: '', toastUntil: 0, bobT: 0, lastBeat: null,
   pop: {}, confirm: null, dragOver: false, lastRaw: '',
 };
@@ -111,18 +109,18 @@ function onDeck(e) {
   let perf = now();
   try { const ts = AC.getOutputTimestamp(); if (ts.performanceTime) perf = ts.performanceTime + (m.t - ts.contextTime) * 1000; } catch (err) { }
   rep = { pos: m.pos / sr, perf, run: m.run };
-  if (m.ended && st.playing) { st.playing = false; midiOutStop(); toast('Se acabó la rola'); }
+  if (m.ended && st.playing) { st.playing = false; toast('Se acabó la rola'); }
 }
 const rate = () => 1 + st.pitch / 100;
-const speed = () => (st.reverse ? -1 : 1) * rate() * st.bend * st.nudge;
+const speed = () => (st.reverse ? -1 : 1) * rate() * st.bend;
 function posNow(t = now()) {
   if (!rep || !st.track) return 0;
   if (!rep.run) return rep.pos;
   return clamp(rep.pos + (t - rep.perf) / 1000 * speed(), 0, st.track.dur);
 }
 function seek(s) { if (!st.track) return; s = clamp(s, 0, st.track.dur - 0.01); deck('seek', { pos: Math.round(s * sr) }); rep = { pos: s, perf: now(), run: rep ? rep.run : false }; }
-function play() { if (!st.track) return; if (AC.state === 'suspended') AC.resume(); deck('play'); st.playing = true; if (rep) { rep.run = true; rep.perf = now(); } linkPublish(true); }
-function pause() { deck('pause'); st.playing = false; midiOutStop(); }
+function play() { if (!st.track) return; if (AC.state === 'suspended') AC.resume(); deck('play'); st.playing = true; if (rep) { rep.run = true; rep.perf = now(); } }
+function pause() { deck('pause'); st.playing = false; }
 function togglePlay() {
   if (!st.track) { toast('Primero carga una rola: SELECT → Música'); return; }
   st.cuePreview = false; st.gate = -1;
@@ -161,28 +159,40 @@ function addFiles(files) {
     if (st.lib.some(x => x.name === f.name && x.size === f.size)) continue;
     const it = Object.assign({ file: f, name: f.name, size: f.size }, parseName(f.name));
     const c = store.get(trackKey(it), null);
-    if (c) Object.assign(it, { bpmRaw: c.bpmRaw, key: c.key, offset: c.offset, analyzed: true });
+    if (c && c.av === ANALYSIS_V) Object.assign(it, { bpmRaw: c.bpmRaw, key: c.key, offset: c.offset, analyzed: true });
     st.lib.push(it); n++;
   }
   if (n) { toast(n === 1 ? '1 rola agregada' : n + ' rolas agregadas'); queueAnalysis(); }
   return n;
 }
 async function decode(file) { const ab = await file.arrayBuffer(); return await AC.decodeAudioData(ab); }
+const ANALYSIS_V = 2, ENV_RATE = 2000;
+function peakEnv(buf) {   // pico cada 0.5 ms: lo mismo que dibuja la onda, para que el grid caiga en el golpe que ves
+  const L = buf.getChannelData(0), R = buf.numberOfChannels > 1 ? buf.getChannelData(1) : L;
+  const B = buf.sampleRate / ENV_RATE, n = Math.floor(L.length / B), e = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    let m = 0; const a = Math.floor(i * B), b = Math.floor((i + 1) * B);
+    for (let j = a; j < b; j++) { const v = Math.max(Math.abs(L[j]), Math.abs(R[j])); if (v > m) m = v; }
+    e[i] = m;
+  }
+  return e;
+}
 async function analyzeBuffer(buf) {
+  const env = peakEnv(buf);
   const n = Math.ceil(buf.duration * 12000);
   const oc = new OfflineAudioContext(1, n, 12000);
   const s = oc.createBufferSource(); s.buffer = buf; s.connect(oc.destination); s.start();
   const r = await oc.startRendering();
   const x = r.getChannelData(0).slice();
-  if (!worker) { await new Promise(r => setTimeout(r, 30)); return MKA.analyze(x, 12000, {}); }
+  if (!worker) { await new Promise(r => setTimeout(r, 30)); return MKA.analyze(x, 12000, { env, envRate: ENV_RATE }); }
   return await new Promise(res => {
     const h = e => { worker.removeEventListener('message', h); res(e.data); };
     worker.addEventListener('message', h);
-    worker.postMessage({ x, sr: 12000 }, [x.buffer]);
+    worker.postMessage({ x, sr: 12000, env, envRate: ENV_RATE }, [x.buffer, env.buffer]);
   });
 }
 function saveTrackMeta(it) {
-  store.set(trackKey(it), { bpmRaw: it.bpmRaw, key: it.key, offset: it.offset, cue: it.cue, hot: it.hot });
+  store.set(trackKey(it), { bpmRaw: it.bpmRaw, key: it.key, offset: it.offset, cue: it.cue, hot: it.hot, av: it.analyzed ? ANALYSIS_V : 0 });
 }
 let analyzing = false;
 async function queueAnalysis() {
@@ -194,7 +204,7 @@ async function queueAnalysis() {
     const buf = await decode(it.file);
     const r = await analyzeBuffer(buf);
     Object.assign(it, { bpmRaw: r.bpm, key: r.key, offset: r.offset, analyzed: true });
-    const old = store.get(trackKey(it), {}); store.set(trackKey(it), Object.assign(old, { bpmRaw: r.bpm, key: r.key, offset: r.offset }));
+    const old = store.get(trackKey(it), {}); store.set(trackKey(it), Object.assign(old, { bpmRaw: r.bpm, key: r.key, offset: r.offset, av: ANALYSIS_V }));
     if (st.track && st.track.item === it) Object.assign(st.track, { bpmRaw: r.bpm, key: r.key, offset: r.offset, analyzing: false });
   } catch (e) { it.failed = true; }
   it.busy = false; analyzing = false;
@@ -203,7 +213,7 @@ async function queueAnalysis() {
 async function loadTrack(it) {
   if (st.playing) pause();
   st.loop.on = false; deck('loop', { on: false, a: 0, b: 0 });
-  st.sync = false; st.tapTimes = []; st.cuePreview = false; st.gate = -1;
+  st.tapTimes = []; st.cuePreview = false; st.gate = -1;
   toast('Cargando…');
   let buf;
   try { buf = await decode(it.file); } catch (e) { toast('No pude leer ese archivo'); return; }
@@ -228,7 +238,7 @@ async function loadTrack(it) {
     bpmRaw: it.bpmRaw || null, key: it.key != null ? it.key : null, offset: it.offset != null ? it.offset : null,
     bpmTap: null, analyzing: !it.analyzed,
   };
-  st.cue = meta.cue != null ? meta.cue : (cfg.autoCue ? first : 0);
+  st.cue = meta.cue != null ? meta.cue : (cfg.autoCue ? (it.offset != null && it.analyzed ? it.offset : first) : 0);
   st.hot = Array.isArray(meta.hot) ? meta.hot.slice(0, 4).concat([null, null, null, null]).slice(0, 4) : [null, null, null, null];
   const Lc = L.slice(), Rc = R === L ? Lc : R.slice();
   node.port.postMessage({ cmd: 'load', L: Lc, R: Rc }, Rc === Lc ? [Lc.buffer] : [Lc.buffer, Rc.buffer]);
@@ -244,9 +254,9 @@ async function loadTrack(it) {
       Object.assign(it, { bpmRaw: r.bpm, key: r.key, offset: r.offset, analyzed: true });
       if (st.track && st.track.item === it) {
         Object.assign(st.track, { bpmRaw: r.bpm, key: r.key, offset: r.offset, analyzing: false });
-        if (cfg.autoCue && meta.cue == null) { st.cue = Q(first); if (!st.playing) seek(st.cue); }
+        if (cfg.autoCue && meta.cue == null) { st.cue = r.offset != null ? r.offset : first; if (!st.playing) seek(st.cue); }
       }
-      const old = store.get(trackKey(it), {}); store.set(trackKey(it), Object.assign(old, { bpmRaw: r.bpm, key: r.key, offset: r.offset }));
+      const old = store.get(trackKey(it), {}); store.set(trackKey(it), Object.assign(old, { bpmRaw: r.bpm, key: r.key, offset: r.offset, av: ANALYSIS_V }));
     } catch (e) { if (st.track) st.track.analyzing = false; }
     it.busy = false;
   }
@@ -258,7 +268,7 @@ function persistCues() { if (!st.track) return; const it = st.track.item; it.cue
 function cuePress() {
   if (!st.track) { toast('Primero carga una rola'); return; }
   popBtn('A');
-  const p = posNow();
+  const p = posNow(st.pressT);
   if (st.playing) { seek(st.cue); pause(); return; }
   if (Math.abs(p - st.cue) < 0.04) { st.cuePreview = true; play(); return; }
   st.cue = Q(p); seek(st.cue); persistCues(); toast('CUE aquí');
@@ -269,7 +279,7 @@ function hotPress(i) {
   if (!st.track) { toast('Primero carga una rola'); return; }
   popBtn('h' + i);
   if (held.L2) { if (st.hot[i] != null) { st.hot[i] = null; persistCues(); toast('Hotcue ' + (i + 1) + ' borrado'); } return; }
-  const p = posNow();
+  const p = posNow(st.pressT);
   if (st.hot[i] == null) { st.hot[i] = Q(p); persistCues(); toast('Hotcue ' + (i + 1) + ' guardado'); st.hotSetPress = i; return; }
   st.hotSetPress = -1;
   if (cfg.hotGate) { st.gate = i; seek(st.hot[i]); play(); return; }
@@ -284,7 +294,7 @@ function loopToggle() {
   popBtn('B');
   if (st.loop.on) { st.loop.on = false; deck('loop', { on: false, a: 0, b: 0 }); toast('Loop fuera'); return; }
   const bl = beatLen(); if (!bl) { toast('Necesito el BPM para el loop'); return; }
-  const p = posNow(), beats = LOOP_SIZES[st.loopIdx];
+  const p = posNow(st.pressT), beats = LOOP_SIZES[st.loopIdx];
   const a = cfg.quantize ? Math.max(0, floorBeat(p)) : p;
   setLoop(a, a + beats * bl);
   toast('¡Loop de ' + loopLabel() + '!');
@@ -313,18 +323,21 @@ function setPitch(p, byUser) {
   const r = cfg.pitchRange;
   st.pitch = Math.round(clamp(p, -r, r) * 100) / 100;
   deck('rate', { v: rate() });
-  if (byUser && st.sync) { st.sync = false; st.nudge = 1; deck('nudge', { v: 1 }); toast('SYNC apagado'); }
-  if (byUser) linkPublish(true);
 }
 function toggleKeylock() { st.keylock = !st.keylock; deck('keylock', { v: st.keylock }); popBtn('R2'); toast(st.keylock ? 'Key lock: el tono no cambia' : 'Key lock apagado: modo vinilo'); }
 function toggleReverse() { if (!st.track) return; st.reverse = !st.reverse; deck('dir', { v: st.reverse ? -1 : 1 }); popBtn('X'); toast(st.reverse ? 'Reversa' : 'Hacia adelante'); }
-function toggleSync() {
-  popBtn('Y');
-  if (st.sync) { st.sync = false; st.nudge = 1; deck('nudge', { v: 1 }); toast('SYNC apagado'); return; }
-  if (!st.track || !bpmBase()) { toast('Necesito el BPM de la rola'); return; }
-  const m = master();
-  if (!m) { toast('Sin master: activa MIDI IN o Link en Ajustes'); return; }
-  st.sync = true; st.syncJump = true; toast('SYNC con ' + m.name + ' · ' + m.bpm.toFixed(1));
+// reinicio: regresa al inicio de la rola (al primer golpe si el CUE automático está prendido).
+// Parado: al toque. Sonando: hay que mantener Y medio segundo, para no reiniciar sin querer.
+function startPoint() { const t = st.track; if (!t) return 0; if (!cfg.autoCue) return 0; return t.offset != null ? t.offset : t.first; }
+function restart() {
+  if (!st.track) return;
+  if (st.loop.on) { st.loop.on = false; deck('loop', { on: false, a: 0, b: 0 }); }
+  seek(startPoint()); popBtn('Y'); toast('Al inicio de la rola');
+}
+function restartPress() {
+  if (!st.track) { toast('Primero carga una rola'); return; }
+  if (!st.playing) { restart(); return; }
+  toast('Mantén Y para reiniciar');
 }
 function tap() {
   popBtn('L2');
@@ -354,9 +367,10 @@ const held = {};      // nombre -> { t, shift }
 let selUsed = false;
 const shift = () => !!held.SELECT;
 
-function press(b) {
+function press(b, t = now()) {
   if (held[b]) return;
-  held[b] = { t: now(), shift: shift() && b !== 'SELECT' };
+  held[b] = { t, shift: shift() && b !== 'SELECT' };
+  st.pressT = t;
   st.lastRaw = b;
   if (st.splash) { if (now() - st.splashT > 300) startApp(); return; }
   if (b === 'SELECT') { selUsed = false; return; }
@@ -405,7 +419,7 @@ function deckPress(b) {
     case 'A': cuePress(); break;
     case 'B': loopToggle(); break;
     case 'X': toggleReverse(); break;
-    case 'Y': toggleSync(); break;
+    case 'Y': restartPress(); break;
     case 'UP': setPitch(st.pitch + cfg.pitchStep, true); popBtn('UP'); break;
     case 'DOWN': setPitch(st.pitch - cfg.pitchStep, true); popBtn('DOWN'); break;
     case 'L1': loopSize(-1); break;
@@ -435,6 +449,8 @@ function holdTick() {
         if (Math.abs(v - st.bend) > 0.002) { st.bend = v; deck('bend', { v }); }
       }
     }
+    const hy = held.Y;
+    if (hy && !hy.shift && !hy.done && st.playing && t - hy.t > 500) { hy.done = true; restart(); }
     const l2 = held.L2;
     if (l2 && !l2.shift && !l2.long && t - l2.t > 900) { l2.long = true; bpmAuto(); }
   }
@@ -449,7 +465,7 @@ window.addEventListener('keydown', e => {
   const b = KEYMAP[e.code]; if (!b) return;
   e.preventDefault();
   if (e.repeat || keysDown.has(e.code)) return;
-  keysDown.add(e.code); press(b);
+  keysDown.add(e.code); press(b, e.timeStamp || now());
 });
 window.addEventListener('keyup', e => {
   const b = KEYMAP[e.code]; if (!b) return;
@@ -467,7 +483,7 @@ function pollPads() {
     for (const [i, b] of Object.entries(PADMAP)) {
       const on = !!(p.buttons[i] && (p.buttons[i].pressed || p.buttons[i].value > 0.5));
       const k = p.index + ':' + i;
-      if (on !== !!padState[k]) { padState[k] = on; on ? press(b) : release(b); }
+      if (on !== !!padState[k]) { padState[k] = on; on ? press(b, p.timestamp || now()) : release(b); }
     }
   }
 }
@@ -509,12 +525,7 @@ const SETTINGS = [
   { k: 'keyStyle', name: 'Notación de key', vals: ['openkey', 'camelot', 'clasica'], fmt: v => ({ openkey: 'Open Key (1m)', camelot: 'Camelot (8A)', clasica: 'Clásica (Am)' })[v], desc: 'Open Key: números vecinos mezclan bien (5m con 4m, 6m y 5d). Camelot es lo mismo con otros números.' },
   { k: 'bpmRange', name: 'Rango de BPM', vals: ['auto', '60-120', '70-140', '80-160', '90-180'], fmt: v => v === 'auto' ? 'Automático' : v.replace('-', '–'), desc: 'Si una rola sale al doble o a la mitad, elige el rango de tu género. House 80–160, lo-fi y hip-hop 60–120.' },
   { k: 'timeMode', name: 'Tiempo', vals: ['restante', 'transcurrido'], fmt: v => v === 'restante' ? 'Restante' : 'Transcurrido', desc: 'Qué reloj ves en grande: lo que falta para que acabe la rola o lo que lleva.' },
-  { k: 'autoCue', name: 'CUE automático', vals: [true, false], fmt: onoff, desc: 'Al cargar una rola nueva, el CUE se pone en el primer sonido.' },
-  { k: 'midiIn', name: 'MIDI clock IN', vals: () => [''].concat(midiNames('in')), fmt: v => v || 'Apagado', desc: 'Recibe el clock de otro equipo por USB‑C. Con Y (SYNC) el deck sigue su tempo y su beat.' },
-  { k: 'midiInTransport', name: 'Start/Stop del MIDI IN', vals: [true, false], fmt: onoff, desc: 'El Start y el Stop del equipo maestro también dan play y pausa aquí.' },
-  { k: 'midiOut', name: 'MIDI clock OUT', vals: () => ['', '*'].concat(midiNames('out')), fmt: v => v === '*' ? 'Todos los puertos' : v || 'Apagado', desc: 'Manda clock (24 ppqn) pegado al beat de la rola: tu caja de ritmos o tu 303 tocan a tempo con el deck.' },
-  { k: 'midiOutTransport', name: 'Mandar Start/Stop', vals: [true, false], fmt: onoff, desc: 'Al dar play o pausa, también arranca o para el equipo conectado.' },
-  { k: 'link', name: 'Ableton Link', vals: [false, 'seguir', 'guiar'], fmt: v => v === 'guiar' ? 'Guiar' : v ? 'Seguir' : 'Apagado', desc: 'Sincroniza por WiFi con Ableton, otra Brick o apps con Link (necesita el puente link_bridge.py). Seguir: con Y (SYNC) el deck se pega a la sesión. Guiar: la sesión toma el tempo de este deck.' },
+  { k: 'autoCue', name: 'CUE automático', vals: [true, false], fmt: onoff, desc: 'Al cargar una rola, el CUE se pone en el primer golpe (el primer punto amarillo del grid). INICIO (Y) también regresa ahí.' },
   { k: '_test', name: 'Probar botones', action: () => { st.sub = 'test'; }, desc: 'Muestra qué botón estás presionando. START para salir.' },
   { k: '_reset', name: 'Valores de fábrica', action: () => {
       if (!(st.confirm && st.confirm.k === 'reset' && now() - st.confirm.t < 2500)) { st.confirm = { k: 'reset', t: now() }; toast('A otra vez para confirmar'); return; }
@@ -538,116 +549,6 @@ function setPress(b, rep) {
 }
 function applyCfg(k) {
   if (!k || k === 'pitchRange') setPitch(st.pitch, false);
-  if (!k || k === 'midiIn' || k === 'midiOut') bindMidi();
-  if (!k || k === 'link') { if (cfg.link) linkConnect(); else linkClose(); }
-  if (k === 'midiOut' && !cfg.midiOut) midiOutStop();
-}
-
-// ───────────────────────── MIDI (USB‑C) ─────────────────────────
-let midi = null, midiErr = '';
-const mIn = { times: [], ticks: 0, last: 0, start: false, bpm: null, flash: 0 };
-const mOut = { running: false, k: 0, needStart: false, flash: 0, lastBeatAt: 0 };
-async function initMidi() {
-  if (!navigator.requestMIDIAccess) { midiErr = 'Este navegador no tiene MIDI (usa Chrome)'; return; }
-  try { midi = await navigator.requestMIDIAccess({ sysex: false }); midi.onstatechange = bindMidi; bindMidi(); }
-  catch (e) { midiErr = 'Sin permiso de MIDI'; }
-}
-function midiNames(dir) { if (!midi) return []; const m = dir === 'in' ? midi.inputs : midi.outputs; return [...m.values()].map(p => p.name); }
-function bindMidi() {
-  if (!midi) return;
-  for (const p of midi.inputs.values()) p.onmidimessage = cfg.midiIn && p.name === cfg.midiIn ? onMidiIn : null;
-}
-function outPorts() {
-  if (!midi || !cfg.midiOut) return [];
-  return [...midi.outputs.values()].filter(p => cfg.midiOut === '*' || p.name === cfg.midiOut);
-}
-function midiSend(msg, at) { for (const p of outPorts()) try { p.send(msg, at); } catch (e) { } }
-function onMidiIn(e) {
-  const s = e.data[0], t = e.timeStamp || now();
-  if (s === 0xF8) {
-    mIn.ticks++; mIn.last = t; mIn.times.push(t); if (mIn.times.length > 72) mIn.times.shift();
-    if (mIn.ticks % 24 === 0) mIn.flash = t;
-    const n = mIn.times.length;
-    if (n >= 12) { const iv = (mIn.times[n - 1] - mIn.times[0]) / (n - 1); const b = 60000 / (iv * 24); mIn.bpm = mIn.bpm ? mIn.bpm * 0.85 + b * 0.15 : b; }
-  } else if (s === 0xFA) { mIn.ticks = 0; mIn.start = true; mIn.last = t; if (cfg.midiInTransport && st.track && !st.playing) { seek(st.cue); play(); } }
-  else if (s === 0xFB) { mIn.start = true; if (cfg.midiInTransport && st.track && !st.playing) play(); }
-  else if (s === 0xFC) { if (cfg.midiInTransport && st.playing) pause(); }
-  else if (s === 0xF2) { mIn.ticks = ((e.data[2] << 7) | e.data[1]) * 6; mIn.start = true; }
-}
-const midiInAlive = () => cfg.midiIn && mIn.bpm && now() - mIn.last < 500;
-// clock OUT: cada tick cae donde la rola llega a ese 1/24 de beat (incluye la latencia de salida)
-function midiOutTick() {
-  if (!outPorts().length) { mOut.running = false; return; }
-  const t = now(), bl = beatLen(), sp = speed();
-  if (!st.playing || !st.track || !bl || sp <= 0 || !rep || !rep.run) return;
-  const tk = bl / 24, off = gridOff(), p = posNow(t);
-  if (!mOut.running) { mOut.k = Math.ceil((p - off) / bl - 1e-6) * 24; mOut.running = true; mOut.needStart = true; }
-  let tp = off + mOut.k * tk;
-  if (tp < p - 2 * tk || tp > p + bl * 1.05) { mOut.k = Math.ceil((p - off) / tk); }   // hubo salto (cue, loop, hotcue)
-  for (let guard = 0; guard < 96; guard++) {
-    tp = off + mOut.k * tk;
-    const at = t + (tp - p) / sp * 1000;
-    if (at > t + 50) break;
-    const when = Math.max(at, t);
-    if (mOut.needStart) {
-      if (mOut.k % 24 !== 0) { mOut.k++; continue; }
-      if (cfg.midiOutTransport) midiSend([0xFA], when);
-      mOut.needStart = false;
-    }
-    midiSend([0xF8], when);
-    if (mOut.k % 24 === 0) mOut.flash = when;
-    mOut.k++;
-  }
-}
-function midiOutStop() { if (mOut.running && cfg.midiOutTransport) midiSend([0xFC]); mOut.running = false; }
-
-// ───────────────────────── Ableton Link (WiFi, vía puente) ─────────────────────────
-const lk = { ws: null, ok: false, peers: 0, tempo: null, beat: null, at: 0, lastPub: 0, retry: null, flashBeat: -1, flash: 0 };
-function linkConnect() {
-  if (!cfg.link || lk.ws) return;
-  clearTimeout(lk.retry);
-  try { lk.ws = new WebSocket(cfg.linkUrl); } catch (e) { lk.ws = null; return; }
-  lk.ws.onopen = () => { lk.ok = true; toast('Link conectado'); };
-  lk.ws.onmessage = e => {
-    try { const m = JSON.parse(e.data); if (m.t === 'state') { lk.tempo = m.tempo; lk.beat = m.beat; lk.peers = m.peers; lk.at = now(); } } catch (err) { }
-  };
-  lk.ws.onclose = () => { const was = lk.ok; lk.ok = false; lk.ws = null; if (was) toast('Link desconectado'); if (cfg.link) lk.retry = setTimeout(linkConnect, 3000); };
-  lk.ws.onerror = () => { };
-}
-function linkClose() { cfg.link = false; clearTimeout(lk.retry); if (lk.ws) lk.ws.close(); lk.ws = null; lk.ok = false; }
-const linkBeatNow = () => lk.beat == null ? null : lk.beat + (now() - lk.at) / 1000 * lk.tempo / 60;
-function linkPublish(force) {   // modo Guiar: la sesión toma el tempo del deck (nunca mientras estás en SYNC)
-  if (!lk.ok || cfg.link !== 'guiar' || st.sync || !st.playing || !bpmNow()) return;
-  const b = Math.round(bpmNow() * 100) / 100;
-  if (force || Math.abs(b - lk.lastPub) > 0.005) { lk.lastPub = b; try { lk.ws.send(JSON.stringify({ t: 'tempo', bpm: b })); } catch (e) { } }
-}
-
-// ───────────────────────── SYNC (seguir al master) ─────────────────────────
-function master() {
-  if (lk.ok && lk.tempo) return { name: 'Link', bpm: lk.tempo, beat: linkBeatNow() };
-  if (midiInAlive()) {
-    let beat = null;
-    if (mIn.start) { const iv = 60000 / (mIn.bpm * 24); beat = (mIn.ticks + (now() - mIn.last) / iv) / 24; }
-    return { name: 'MIDI', bpm: mIn.bpm, beat };
-  }
-  return null;
-}
-function syncTick() {
-  if (!st.sync) return;
-  const m = master(), base = bpmBase();
-  if (!m || !base) { st.sync = false; st.nudge = 1; deck('nudge', { v: 1 }); toast('Se perdió el master: SYNC apagado'); return; }
-  const want = (m.bpm / base - 1) * 100;
-  if (Math.abs(want) > cfg.pitchRange) { if (!st.syncWarn) toast('El master está fuera de tu rango de pitch'); st.syncWarn = true; }
-  else st.syncWarn = false;
-  if (Math.abs(want - st.pitch) > 0.004) setPitch(want, false);
-  // fase: acerca el beat de la rola al beat del master (corrección suave)
-  let nudge = 1;
-  if (m.beat != null && st.playing && !st.reverse && st.track.offset != null) {
-    let err = m.beat - beatIdx(posNow()); err -= Math.round(err);
-    if (st.syncJump) { st.syncJump = false; if (Math.abs(err) > 0.04) { seek(posNow() + err * beatLen()); return; } }   // primero salta al beat
-    if (Math.abs(err) > 0.005) nudge = 1 + clamp(err * 0.3, -0.04, 0.04);                                        // luego lo sostiene
-  }
-  if (Math.abs(nudge - st.nudge) > 0.0005) { st.nudge = nudge; deck('nudge', { v: nudge }); }
 }
 
 // ───────────────────────── dibujo ─────────────────────────
@@ -726,18 +627,11 @@ function drawDeck() {
   // ── estado (pastillas) ──
   let x = 14; const py = 108;
   // contador del compás (1 2 3 4), como en un CDJ
-  const bb = t && beatLen() && t.offset != null ? ((Math.floor(beatIdx(p) + 1e-6) % 4) + 4) % 4 : -1;
+  const bi = t && beatLen() && t.offset != null ? beatIdx(p) : -1;
+  const bb = bi >= -0.02 ? Math.floor(bi + 0.02) % 4 : -1;
   for (let i = 0; i < 4; i++) rrect(x + i * 15, py + 4, 12, 7, 2, i === bb ? YEL : PAPER, i === bb ? 1 : 0.18);
   x += 4 * 15 + 8;
   if (cfg.quantize) x += pill(x, py, 'Q', true) + 5;
-  // MIDI / Link a la derecha
-  const right = [];
-  const fl = ts => now() - ts < 90;
-  if (cfg.midiIn) right.push(['MIDI IN', midiInAlive(), fl(mIn.flash)]);
-  if (cfg.midiOut) right.push(['MIDI OUT', mOut.running, fl(mOut.flash)]);
-  if (cfg.link) { const lb = linkBeatNow(); if (lb != null && Math.floor(lb) !== lk.flashBeat) { lk.flashBeat = Math.floor(lb); lk.flash = now(); } right.push([(cfg.link === 'guiar' ? 'LINK ▲' : 'LINK') + (lk.ok ? ' ' + lk.peers : ''), lk.ok, fl(lk.flash)]); }
-  let rx = 500;
-  for (let i = right.length - 1; i >= 0; i--) { const [l, on, f] = right[i]; const w = tw(F.SMALLB, l) + 22; rx -= w; pill(rx, py, l, on, f); rx -= 5; }
 
   drawWave(t, p);
   drawOverview(t, p);
@@ -761,7 +655,7 @@ function drawWave(t, p) {
   const bl = beatLen(), off = gridOff();
   // grid: línea suave por compás, punto por beat
   if (bl && t.offset != null) {
-    const k0 = Math.ceil((t0 - off) / bl), k1 = Math.floor((t0 + win - off) / bl);
+    const k0 = Math.max(0, Math.ceil((t0 - off) / bl)), k1 = Math.floor((t0 + win - off) / bl);
     if (k1 - k0 < 200) for (let k = k0; k <= k1; k++) {
       const x = (off + k * bl - t0) * pps, bar = ((k % 4) + 4) % 4 === 0;
       if (bar) rect(x - 0.25, y0, 0.5, h, PAPER, 0.12);
@@ -785,8 +679,6 @@ function drawWave(t, p) {
     rect(c / S, cy - hh, 1 / S, hh * 2, played ? PAPER : YEL, played ? 0.3 : 1);
   }
   // cue y hotcues
-  const cx = (st.cue - t0) * pps;
-  if (cx > -6 && cx < LW + 6) tri(cx - 5, y0, cx + 5, y0, cx, y0 + 7, PAPER);
   st.hot.forEach((hc, i) => {
     if (hc == null) return; const x = (hc - t0) * pps; if (x < -8 || x > LW + 8) return;
     rect(x - 0.5, y0, 1, h, YEL, 0.7); disc(x, y0 + 9, 7, YEL); txtC(F.SMALLB, x, y0 + 4, String(i + 1), INK);
@@ -822,7 +714,10 @@ function chip(cx, y, label, hi, a = 1) {   // etiqueta de tecla, como la serigra
 function button(x, y, w, h, label, on, key, opts = {}) {
   const pp = opts.pop || 0, a = opts.dim ? 0.35 : 1;
   if (on) rrect(x - pp, y - pp, w + pp * 2, h + pp * 2, 7, YEL, a);
-  else { rrect(x - pp, y - pp, w + pp * 2, h + pp * 2, 7, PAPER, 0.08 * a); rrectStroke(x - pp + 0.5, y - pp + 0.5, w + pp * 2 - 1, h + pp * 2 - 1, 7, 1, PAPER, 0.18 * a); }
+  else {
+    rrect(x - pp, y - pp, w + pp * 2, h + pp * 2, 7, PAPER, 0.08 * a); rrectStroke(x - pp + 0.5, y - pp + 0.5, w + pp * 2 - 1, h + pp * 2 - 1, 7, 1, PAPER, 0.18 * a);
+    if (opts.fill > 0) rrect(x, y, Math.max(14, w * opts.fill), h, 7, YEL, 0.5 * a);
+  }
   const kw = key ? tw(F.SMALLB, key) + 8 : 0;
   txt(F.SMALLB, x + 7, y + h / 2 - 5, label, on ? INK : PAPER, (on ? 1 : 0.85) * a);
   if (key) { rrect(x + w - kw - 4, y + h / 2 - 6, kw, 12, 3, on ? INK : PAPER, (on ? 0.85 : 0.16) * a); txtC(F.SMALLB, x + w - 4 - kw / 2, y + h / 2 - 4.5, key, on ? YEL : PAPER, (on ? 1 : 0.75) * a); }
@@ -863,7 +758,8 @@ function drawControls(t) {
   button(294, ly, 44, lh, sh ? jb + '▶' : '×2', held.R1 && true, 'R1', { pop: popScale('R1') });
   // ── funciones a la derecha ──
   const c1 = 348, c2 = 427, bw = 77;
-  button(c1, 262, bw, 24, 'SYNC', st.sync, 'Y', { pop: popScale('Y'), dim: sh });
+  const ry = held.Y && !held.Y.shift, rk = ry && st.playing ? Math.min(1, (now() - held.Y.t) / 500) : ry ? 1 : 0;
+  button(c1, 262, bw, 24, 'INICIO', rk >= 1, 'Y', { pop: popScale('Y'), dim: sh, fill: rk });
   button(c2, 262, bw, 24, sh ? 'PITCH 0' : 'KEY LOCK', !sh && st.keylock, 'R2', { pop: popScale('R2') });
   button(c1, 292, bw, 24, 'REV', st.reverse, 'X', { pop: popScale('X'), dim: sh });
   button(c2, 292, bw, 24, sh ? 'BORRAR' : 'TAP', sh ? del : !!(t && t.bpmTap), 'L2', { pop: popScale('L2') });
@@ -920,9 +816,6 @@ function drawSettings() {
   rrect(12, 272, LW - 24, 76, 12, YEL);
   txt(F.UIB, 24, 280, s.name, INK);
   let d = s.desc;
-  if ((s.k === 'midiIn' || s.k === 'midiOut') && midiErr) d = midiErr + '. ' + d;
-  if ((s.k === 'midiIn' || s.k === 'midiOut') && midi && !midiNames(s.k === 'midiIn' ? 'in' : 'out').length) d = 'No veo equipos MIDI: conecta uno por USB‑C. ' + d;
-  if (s.k === 'link') d += lk.ok ? '  Conectado: ' + lk.peers + (lk.peers === 1 ? ' equipo' : ' equipos') + ' en la sesión.' : cfg.link ? '  Buscando el puente en ' + cfg.linkUrl + '…' : '';
   para(F.UI, 24, 297, LW - 52, 14, d, INK, 0.85);
   footer('↑↓ elegir   ←→ cambiar   A cambiar   B volver');
 }
@@ -989,17 +882,14 @@ async function startApp() {
   st.started = true;
   try { await initAudio(); } catch (e) { console.error(e); toast('No pude abrir el audio: ' + e.message); }
   st.splash = false;
-  initMidi().then(() => applyCfg());
-  if (cfg.link) linkConnect();
+  applyCfg();
   queueAnalysis();
 }
 function loop() {
-  pollPads(); holdTick(); syncTick(); midiOutTick();
-  if (st.playing && lk.ok) linkPublish(false);
+  pollPads(); holdTick();
   render();
   requestAnimationFrame(loop);
 }
-setInterval(() => { if (st.started) midiOutTick(); }, 10);   // el clock no depende de los cuadros de la pantalla
 (async () => {
   const [f, l] = await Promise.all([loadImg('img-face'), loadImg('img-logo')]);
   IMG.faceK = tint(f, INK); IMG.faceY = tint(f, YEL); IMG.faceW = tint(f, PAPER); IMG.logo = l; IMG.logoK = tint(l, INK);

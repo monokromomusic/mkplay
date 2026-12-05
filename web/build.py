@@ -12,7 +12,7 @@ version = re.search(r"VERSION = '([^']+)', PHASE = '([^']+)'", app)
 tag = f"{version.group(1)}-{version.group(2)}"
 core, analysis = rd('src/core_deck.js'), rd('src/analysis.js')
 worklet = core + '\n' + rd('src/worklet.js')
-worker = analysis + "\nonmessage = e => { postMessage(MKA.analyze(e.data.x, e.data.sr, {})); };\n"
+worker = analysis + "\nonmessage = e => { postMessage(MKA.analyze(e.data.x, e.data.sr, { env: e.data.env, envRate: e.data.envRate })); };\n"
 for s in (worklet, worker, app, analysis):
     assert '</script' not in s.lower()
 
