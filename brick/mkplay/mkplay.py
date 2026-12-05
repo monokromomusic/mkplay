@@ -1,190 +1,300 @@
 #!/usr/bin/env python3
-"""MKPLAY — single-deck DJ player. Port of MKPLAY 1.5 (web) to
-Python + pygame (SDL2) for the TrimUI Brick running Knulli.
+"""MKPLAY 0.4.3 alpha — un reproductor para DJ en la palma de tu mano (TrimUI Brick, Knulli).
 
-Run:  python3 mkplay.py [--fullscreen] [--music DIR] [file]
+Misma pantalla y controles que la versión web 0.4.3: lienzo de 512×384 a 2x
+(1024×768), sistema visual de AcidGen. Todo se controla con los botones:
+SELECT mantenido = SHIFT, SELECT tocado = siguiente pantalla, SELECT + START = salir.
 """
 import argparse
 import json
+import math
 import os
+import sys
 import threading
 import time
 
 os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
-import numpy as np   # noqa: E402
-import pygame        # noqa: E402
+import numpy as np            # noqa: E402
+import pygame                 # noqa: E402
+import pygame.gfxdraw         # noqa: E402
 
-import analysis      # noqa: E402
+import analysis as A          # noqa: E402
 from controls import BUTTONS, Controls, default_path   # noqa: E402
-from engine import SR, AudioOut, Deck   # noqa: E402
+from engine import SR, AudioOut, Deck                  # noqa: E402
 
-VERSION = "1.5"
+VERSION, PHASE = "0.4.3", "alpha"
+LW, LH, S = 512, 384, 2
+YEL, INK, PAPER = (254, 223, 8), (0, 0, 0), (255, 255, 255)
 HERE = os.path.dirname(os.path.abspath(__file__))
-W, H = 512, 384                      # logical canvas, scaled x2 to 1024x768
-
-G, GD, GK = (57, 255, 20), (26, 122, 9), (13, 61, 4)
-AM, RE, CY = (255, 140, 0), (255, 34, 0), (0, 255, 255)
-BG, BLACK = (6, 6, 6), (0, 0, 0)
-CUE_COLORS = [(57, 255, 20), (255, 140, 0), (0, 255, 255), (255, 34, 0),
-              (204, 0, 255), (255, 255, 0), (255, 102, 153), (153, 255, 153)]
-LOOP_SIZES = [0.5, 1, 2, 4, 8, 16]
-RANGES = [8, 16, 50, 100]
-# R1 + button -> hotcue index (same positions: left, up, right, down)
-HOTCUE_KEYS = {"LEFT": 0, "UP": 1, "RIGHT": 2, "DOWN": 3, "Y": 4, "X": 5, "A": 6, "B": 7}
-SPECIAL = "←↑→↓▶◀⏸"
+SCREENS = ["deck", "musica", "ajustes", "info"]
+LOOP_SIZES = [0.25, 0.5, 1, 2, 4, 8, 16, 32]
+ZOOMS = [2, 4, 8, 16, 32]
+HOT_KEYS = ["A", "B", "X", "Y"]
+DEFAULTS = {
+    "pitchRange": 8, "pitchStep": 0.05, "bendAmt": 4, "hotGate": False, "quantize": True,
+    "keyStyle": "camelot", "bpmRange": "auto", "timeMode": "restante", "autoCue": True,
+    "music_dir": "/userdata/music", "audio_chunk": 1024,
+}
+sys.setswitchinterval(0.002)   # el hilo de audio pide el GIL seguido
 
 
-def fmt(s):
-    s = max(0.0, s or 0.0)
-    return f"{int(s // 60):02d}:{int(s % 60):02d}:{int((s % 1) * 100):02d}"
+def now():
+    return time.monotonic() * 1000.0
 
 
-def fmt_short(s):
-    s = max(0.0, s or 0.0)
-    return f"{int(s // 60):02d}:{int(s % 60):02d}"
+def clamp(v, a, b):
+    return a if v < a else b if v > b else v
 
 
-def beats_label(b):
-    return "1/2" if b == 0.5 else str(int(b))
+def mix(c, a, bg=INK):
+    return tuple(int(round(bg[i] + (c[i] - bg[i]) * a)) for i in range(3))
 
 
-# ── text rendering with letter spacing + hand-drawn glyphs ────────────────
-class Text:
-    def __init__(self):
-        path = os.path.join(HERE, "fonts", "VT323-Regular.ttf")
-        self.fonts = {}
-        self.path = path
+def fmt_len(s):
+    s = max(0, s)
+    return f"{int(s // 60)}:{int(s % 60):02d}"
+
+
+# ───────────────────────── dibujo (mismo sistema que la web) ─────────────────────────
+class Gfx:
+    FONTS = {"UI": ("Rubik-Medium", 11), "UIB": ("Rubik-Bold", 12), "SMALL": ("Rubik-Medium", 9),
+             "SMALLB": ("Rubik-Bold", 9), "DISP": ("Righteous", 20), "BIG": ("Righteous", 34),
+             "HUGE": ("Righteous", 46), "MEGA": ("Righteous", 64)}
+    SYMS = "⇧◀▶←→↑↓"   # no vienen en las fuentes: se dibujan
+
+    def __init__(self, surf):
+        self.s = surf
+        self.f, self.dy = {}, {}
+        for k, (name, size) in self.FONTS.items():
+            fnt = pygame.font.Font(os.path.join(HERE, "assets", name + ".ttf"), size * S)
+            self.f[k] = fnt
+            asc, desc = fnt.get_ascent(), fnt.get_descent()
+            self.dy[k] = size * S * asc / (asc - desc) - asc     # 'top' como en el canvas
         self.cache = {}
+        face = pygame.image.load(os.path.join(HERE, "assets", "carita.png")).convert_alpha()
+        logo = pygame.image.load(os.path.join(HERE, "assets", "logo.png")).convert_alpha()
+        self.face = {c: self._tint(face, c) for c in (INK, YEL)}
+        self.logo, self.logo_ink = logo, self._tint(logo, INK)
+        self.mk = pygame.image.load(os.path.join(HERE, "assets", "mkplay-logo.png")).convert_alpha()
+        self._scaled = {}
 
-    def font(self, size):
-        if size not in self.fonts:
-            self.fonts[size] = pygame.font.Font(self.path, size)
-        return self.fonts[size]
+    @staticmethod
+    def _tint(img, c):
+        o = img.copy()
+        px = pygame.surfarray.pixels3d(o)
+        px[:, :, 0], px[:, :, 1], px[:, :, 2] = c
+        del px
+        return o
 
-    def _glyph(self, ch, size, color):
-        h = self.font(size).get_height()
-        g = int(h * 0.55)
-        surf = pygame.Surface((g + 2, h), pygame.SRCALPHA)
-        cy, x0 = h // 2, 1
-        if ch == "▶" or ch == "→":
-            pts = [(x0, cy - g // 2), (x0 + g, cy), (x0, cy + g // 2)]
-        elif ch == "◀" or ch == "←":
-            pts = [(x0 + g, cy - g // 2), (x0, cy), (x0 + g, cy + g // 2)]
-        elif ch == "↑":
-            pts = [(x0, cy + g // 2), (x0 + g // 2, cy - g // 2), (x0 + g, cy + g // 2)]
-        elif ch == "↓":
-            pts = [(x0, cy - g // 2), (x0 + g // 2, cy + g // 2), (x0 + g, cy - g // 2)]
-        else:  # ⏸
-            bw = max(1, g // 3)
-            pygame.draw.rect(surf, color, (x0, cy - g // 2, bw, g))
-            pygame.draw.rect(surf, color, (x0 + g - bw, cy - g // 2, bw, g))
-            return surf
-        if ch in "←→↑↓":   # thinner arrows
-            pygame.draw.polygon(surf, color, pts, 0)
-        else:
-            pygame.draw.polygon(surf, color, pts)
-        return surf
+    @staticmethod
+    def P(v):
+        return int(round(v * S))
 
-    def render(self, s, size, color, spacing=0):
-        key = (s, size, color, spacing)
-        surf = self.cache.get(key)
-        if surf is not None:
-            return surf
-        f = self.font(size)
-        if spacing == 0 and not any(c in SPECIAL for c in s):
-            surf = f.render(s, False, color)
-        else:
-            parts = [self._glyph(c, size, color) if c in SPECIAL else f.render(c, False, color) for c in s]
-            w = sum(p.get_width() for p in parts) + spacing * max(0, len(parts) - 1)
-            surf = pygame.Surface((max(1, w), f.get_height()), pygame.SRCALPHA)
-            x = 0
-            for p in parts:
-                surf.blit(p, (x, 0))
-                x += p.get_width() + spacing
-        if len(self.cache) > 600:
-            self.cache.clear()
-        self.cache[key] = surf
-        return surf
+    def rect(self, x, y, w, h, c):
+        if w > 0 and h > 0:
+            pygame.draw.rect(self.s, c, pygame.Rect(self.P(x), self.P(y), max(1, self.P(x + w) - self.P(x)), max(1, self.P(y + h) - self.P(y))))
 
-    def draw(self, dst, s, size, color, pos, spacing=0, anchor="topleft"):
-        surf = self.render(s, size, color, spacing)
-        r = surf.get_rect(**{anchor: pos})
-        dst.blit(surf, r)
+    def rrect(self, x, y, w, h, r, c, width=0):
+        R = pygame.Rect(self.P(x), self.P(y), self.P(w), self.P(h))
+        pygame.draw.rect(self.s, c, R, width=int(width * S) if width else 0, border_radius=int(min(r, h / 2, w / 2) * S))
+
+    def disc(self, x, y, r, c):
+        X, Y, R = self.P(x), self.P(y), max(1, self.P(r))
+        pygame.gfxdraw.filled_circle(self.s, X, Y, R, c)
+        pygame.gfxdraw.aacircle(self.s, X, Y, R, c)
+
+    def ring(self, x, y, r, th, c):
+        X, Y, R = self.P(x), self.P(y), self.P(r)
+        pygame.draw.circle(self.s, c, (X, Y), R, max(1, self.P(th)))
+        pygame.gfxdraw.aacircle(self.s, X, Y, R, c)
+
+    def tri(self, pts, c):
+        q = [(self.P(x), self.P(y)) for x, y in pts]
+        pygame.gfxdraw.filled_polygon(self.s, q, c)
+        pygame.gfxdraw.aapolygon(self.s, q, c)
+
+    # ── texto (con flechas dibujadas) ──
+    def _render(self, f, s, c):
+        k = (f, s, c)
+        r = self.cache.get(k)
+        if r is None:
+            if len(self.cache) > 700:
+                self.cache.clear()
+            r = self.f[f].render(s, True, c)
+            self.cache[k] = r
         return r
 
+    def _parts(self, s):
+        out, buf = [], ""
+        for ch in s:
+            if ch in self.SYMS:
+                if buf:
+                    out.append(buf); buf = ""
+                out.append(("sym", ch))
+            else:
+                buf += ch
+        if buf:
+            out.append(buf)
+        return out
 
-def glow(surf, color):
-    """Cheap CRT glow: blurred copy added under the text."""
-    w, h = surf.get_size()
-    small = pygame.transform.smoothscale(surf, (max(1, w // 4), max(1, h // 4)))
-    blur = pygame.transform.smoothscale(small, (w + 8, h + 8))
-    blur.fill((*[c // 2 for c in color], 255), special_flags=pygame.BLEND_RGBA_MULT)
-    return blur
+    def size(self, f):
+        return self.FONTS[f][1]
+
+    def tw(self, f, s):
+        w = 0
+        for p in self._parts(s):
+            w += self.size(f) * 0.9 * S if isinstance(p, tuple) else self.f[f].size(p)[0]
+        return w / S
+
+    def _sym(self, f, ch, X, Y, c):
+        sz = self.size(f) * S
+        w, h = sz * 0.9, sz
+        cx, cy = X + w / 2, Y + h * 0.58
+        a = sz * 0.34
+        if ch == "◀":
+            pts = [(cx + a * 0.8, cy - a), (cx + a * 0.8, cy + a), (cx - a, cy)]
+        elif ch == "▶":
+            pts = [(cx - a * 0.8, cy - a), (cx - a * 0.8, cy + a), (cx + a, cy)]
+        elif ch == "⇧":
+            pts = [(cx, cy - a * 1.15), (cx + a, cy), (cx + a * 0.45, cy), (cx + a * 0.45, cy + a),
+                   (cx - a * 0.45, cy + a), (cx - a * 0.45, cy), (cx - a, cy)]
+            q = [(int(px), int(py)) for px, py in pts]
+            pygame.draw.polygon(self.s, c, q, max(1, int(sz * 0.09)))
+            return
+        else:   # flechas ← → ↑ ↓
+            d = {"←": (-1, 0), "→": (1, 0), "↑": (0, -1), "↓": (0, 1)}[ch]
+            x1, y1, x2, y2 = cx - d[0] * a, cy - d[1] * a, cx + d[0] * a, cy + d[1] * a
+            pygame.draw.line(self.s, c, (x1, y1), (x2, y2), max(1, int(sz * 0.11)))
+            hx, hy = d[1] * a * 0.6, d[0] * a * 0.6
+            bx, by = x2 - d[0] * a * 0.7, y2 - d[1] * a * 0.7
+            pts = [(x2 + d[0] * 2, y2 + d[1] * 2), (bx + hx, by + hy), (bx - hx, by - hy)]
+        q = [(int(px), int(py)) for px, py in pts]
+        pygame.gfxdraw.filled_polygon(self.s, q, c)
+        pygame.gfxdraw.aapolygon(self.s, q, c)
+
+    def txt(self, f, x, y, s, c, align="left"):
+        if not s:
+            return
+        w = self.tw(f, s) * S
+        X = x * S - (w if align == "right" else w / 2 if align == "center" else 0)
+        Y = y * S + self.dy[f]
+        for p in self._parts(s):
+            if isinstance(p, tuple):
+                self._sym(f, p[1], X, Y, c)
+                X += self.size(f) * 0.9 * S
+            else:
+                img = self._render(f, p, c)
+                self.s.blit(img, (int(X), int(Y)))
+                X += img.get_width()
+
+    def txtC(self, f, x, y, s, c):
+        self.txt(f, x, y, s, c, "center")
+
+    def txtR(self, f, x, y, s, c):
+        self.txt(f, x, y, s, c, "right")
+
+    def fit(self, f, s, w):
+        if self.tw(f, s) <= w:
+            return s
+        while len(s) > 1 and self.tw(f, s + "…") > w:
+            s = s[:-1]
+        return s + "…"
+
+    def para(self, f, x, y, w, lh, s, c):
+        ln, yy = "", y
+        for wd in s.split(" "):
+            t = (ln + " " + wd) if ln else wd
+            if self.tw(f, t) > w and ln:
+                self.txt(f, x, yy, ln, c); yy += lh; ln = wd
+            else:
+                ln = t
+        if ln:
+            self.txt(f, x, yy, ln, c)
+
+    def image(self, img, x, y, w, key):
+        k = (key, int(w * S))
+        sc = self._scaled.get(k)
+        if sc is None:
+            h = img.get_height() * w * S / img.get_width()
+            sc = pygame.transform.smoothscale(img, (int(w * S), int(h)))
+            self._scaled[k] = sc
+        self.s.blit(sc, (self.P(x), self.P(y)))
+        return sc.get_height() / S
 
 
-# ── app ───────────────────────────────────────────────────────────────────
+_ip = [0.0, None]
+
+
+def local_ip():
+    """IP de la Brick en la red (para pasar música por Wi-Fi). No manda nada."""
+    if time.time() - _ip[0] > 5:
+        _ip[0] = time.time()
+        try:
+            import socket
+            so = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            so.connect(("192.0.2.1", 9))
+            _ip[1] = so.getsockname()[0]
+            so.close()
+        except OSError:
+            _ip[1] = None
+    return _ip[1]
+
+
+# ───────────────────────── app ─────────────────────────
 class App:
     def __init__(self, args):
-        self.cfg = self.load_cfg()
-        self.fullscreen = args.fullscreen or self.cfg.get("fullscreen", False)
-        self.screen = self.open_display()
-        pygame.font.init()
-        pygame.joystick.init()
+        self.cfg = dict(DEFAULTS)
+        self.cfg_path = os.path.join(HERE, "config.json")
+        try:
+            with open(self.cfg_path) as f:
+                self.cfg.update(json.load(f))
+        except (OSError, ValueError):
+            pass
+        if args.music:
+            self.cfg["music_dir"] = args.music
+        self.screen = self.open_display(args.fullscreen)
         pygame.mouse.set_visible(False)
         pygame.display.set_caption("MKPLAY " + VERSION)
-        sw, sh = self.screen.get_size()
-        self.scale = max(1, min(sw // W, sh // H))
-        self.offset = ((sw - W * self.scale) // 2, (sh - H * self.scale) // 2)
-        self.canvas = pygame.Surface((W, H))
-        self.scan = pygame.Surface((W, H), pygame.SRCALPHA)
-        for y in range(1, H, 2):
-            pygame.draw.line(self.scan, (0, 0, 0, 26), (0, y), (W, y))
-        self.txt = Text()
+        self.canvas = self.screen if self.screen.get_size() == (LW * S, LH * S) else pygame.Surface((LW * S, LH * S))
+        self.g = Gfx(self.canvas)
         self.clock = pygame.time.Clock()
+        self.cache = A.Cache(os.path.join(HERE, "cache.json"))
 
         self.deck = Deck()
-        self.audio = AudioOut(self.deck, chunk=int(self.cfg.get("audio_chunk", 1024)))
+        self.chunk = int(self.cfg.get("audio_chunk", 1024))
+        self.audio = AudioOut(self.deck, chunk=self.chunk)
         print("[audio]", self.audio.mode, flush=True)
-        self.no_audio = self.audio.mode == "none"
 
         self.ctl = Controls(default_path())
-        names = self.ctl.open_joysticks()
-        print("[input] joysticks:", names, flush=True)
-        self.axis_rest = {}
+        print("[input] joysticks:", self.ctl.open_joysticks(), flush=True)
 
-        self.music_dir = args.music or self.cfg.get("music_dir") or self.find_music_dir()
-        self.reset_track_state()
-        self.status = "NO AUDIO" if self.no_audio else "READY"
-        self.overlay = None              # None | "menu" | "browser" | "about" | "wizard"
-        self.menu_idx = 0
-        self.br_dir = self.cfg.get("last_dir") or self.music_dir
-        self.br_idx, self.br_entries = 0, []
-        self.wiz_idx, self.wiz_block = 0, 0.0
-        self.time_mode = "elapsed"
-        self.pitch_range = 8
-        self.keylock = False
-        self.zoom = 1
-        self.loop_size = 4
+        # estado (igual que st en la web)
+        self.screen_name, self.sub = "deck", None
+        self.splash_t = now()
+        self.track = None
+        self.lib, self.lib_sel, self.set_sel = [], 0, 0
+        self.playing = False
+        self.pitch, self.keylock, self.reverse = 0.0, True, False
+        self.cue, self.cue_manual = 0.0, False
+        self.hot = [None] * 4
+        self.loop = {"on": False, "a": 0.0, "b": 0.0}
+        self.loop_idx, self.zoom, self.bend = 4, 2, 1.0
+        self.cue_preview, self.gate = False, -1
+        self.tap_times, self.toast_s, self.toast_until = [], "", 0
+        self.pop, self.held, self.sel_used = {}, {}, False
+        self.press_t, self.last_raw, self.confirm = 0, "", None
         self.running = True
-        self.t0 = time.time()
-        # hold state
-        self.seek_dir, self.seek_next = 0, 0.0
-        self.pitch_dir, self.pitch_next, self.pitch_held_t = 0, 0.0, 0.0
-        self.nav_dir, self.nav_next = 0, 0.0
-        self.combo_used = False
-        self.load_job = None
-        self.pending = self.pending_bpm = self.pending_key = None
-
+        self.pending, self.loading = None, False
+        self.wiz = None
+        self.refresh_lib()
+        self.apply_rate()
+        threading.Thread(target=self.analyzer, daemon=True).start()
         if self.ctl.joys and not self.ctl.has_mapping():
             self.open_wizard()
-        if args.file:
-            self.load(args.file)
 
-    def open_display(self):
-        """Try SDL's default video driver first, then the ones handhelds use."""
+    def open_display(self, fullscreen):
         explicit = os.environ.get("SDL_VIDEODRIVER")
-        tries = [explicit] if explicit else []
-        tries += [None, "kmsdrm", "mali", "wayland", "x11"]
+        tries = ([explicit] if explicit else []) + [None, "kmsdrm", "mali", "wayland", "x11"]
         last = None
         for drv in tries:
             if drv:
@@ -193,13 +303,11 @@ class App:
                 os.environ.pop("SDL_VIDEODRIVER", None)
             try:
                 pygame.display.init()
-                if self.fullscreen:
-                    scr = pygame.display.set_mode((0, 0), pygame.FULLSCREEN)
-                else:
-                    scr = pygame.display.set_mode((W * 2, H * 2))
+                pygame.font.init()
+                scr = pygame.display.set_mode((0, 0), pygame.FULLSCREEN) if fullscreen else pygame.display.set_mode((LW * S, LH * S))
                 got = pygame.display.get_driver()
                 if got in ("offscreen", "dummy") and got != explicit:
-                    raise pygame.error(f"only got '{got}' (no real screen)")
+                    raise pygame.error(f"solo hay '{got}'")
                 print("[video] driver:", got, "size:", scr.get_size(), flush=True)
                 return scr
             except pygame.error as e:
@@ -208,902 +316,1058 @@ class App:
                 pygame.display.quit()
         raise SystemExit(f"no video driver worked: {last}")
 
-    # ── config ──
-    def load_cfg(self):
-        try:
-            with open(os.path.join(HERE, "config.json")) as f:
-                return json.load(f)
-        except (OSError, ValueError):
-            return {}
-
     def save_cfg(self):
         try:
-            with open(os.path.join(HERE, "config.json"), "w") as f:
+            with open(self.cfg_path, "w") as f:
                 json.dump(self.cfg, f, indent=1)
         except OSError:
             pass
 
-    @staticmethod
-    def find_music_dir():
-        for d in ("/userdata/music", "/userdata/roms/music", os.path.expanduser("~/Music"), HERE):
-            if os.path.isdir(d):
-                return d
-        return "/"
+    def toast(self, s):
+        self.toast_s, self.toast_until = s, now() + 1700
 
-    def reset_track_state(self):
-        self.track_name = None
-        self.dur = 0.0
-        self.sr_orig, self.ch_orig = None, None
-        self.wave = None
-        self.bpm_auto = None
-        self.bpm = None
-        self.key = None
-        self.analyzing = False
-        self.cue = 0.0
-        self.hotcues = [None] * 8
-        self.loop_in = self.loop_out = None
-        self.loop_on = False
-        self.loop_beats = None
-        self.pitch_pct = 0.0
-        self.reverse = False
-        self.cue_preview = False
-        self.paused = False
-        self.taps, self.last_tap = [], 0.0
-        self.tap_info = "TAP TO SET MANUAL BPM"
-        self.tap_val = None
+    def pop_btn(self, k):
+        self.pop[k] = now()
 
-    # ── helpers ──
-    @property
-    def loaded(self):
-        return self.deck.data is not None
-
-    def cur(self):
-        return self.deck.position() / SR
-
-    def set_status(self, s):
-        self.status = s
-
+    # ── tiempo y grid ──
     def rate(self):
-        return 1 + self.pitch_pct / 100
+        return 1 + self.pitch / 100
 
-    def sync_loop(self):
-        if self.loop_on and self.loaded:
-            lo = self.loop_in if self.loop_in is not None else 0.0
-            hi = self.loop_out if self.loop_out is not None else self.dur
-            self.deck.loop = (lo * SR, hi * SR) if hi > lo else None
-        else:
-            self.deck.loop = None
+    def speed(self):
+        return (-1 if self.reverse else 1) * self.rate() * self.bend
 
-    # ── load / eject ──
-    def load(self, path):
-        if self.load_job and self.load_job.is_alive():
+    def pos_now(self):
+        """Lo que se está oyendo (el motor va un bloque adelante)."""
+        if not self.track:
+            return 0.0
+        p = self.deck.pos / SR
+        if self.deck.playing:
+            p -= self.chunk / SR * self.speed()
+        return clamp(p, 0.0, self.track["dur"])
+
+    def bpm_base(self):
+        t = self.track
+        if not t:
+            return None
+        if t.get("bpmTap"):
+            return t["bpmTap"]
+        b = t.get("bpm")
+        if not b:
+            return None
+        if self.cfg["bpmRange"] != "auto":
+            lo, hi = map(float, self.cfg["bpmRange"].split("-"))
+            while b < lo:
+                b *= 2
+            while b >= hi:
+                b /= 2
+        return b
+
+    def bpm_now(self):
+        b = self.bpm_base()
+        return b * self.rate() if b else None
+
+    def beat_len(self):
+        b = self.bpm_base()
+        return 60 / b if b else None
+
+    def grid_off(self):
+        return self.track.get("offset") or 0.0 if self.track else 0.0
+
+    def beat_idx(self, t):
+        bl = self.beat_len()
+        return (t - self.grid_off()) / bl if bl else 0
+
+    def nearest_beat(self, t):
+        bl = self.beat_len()
+        return self.grid_off() + round((t - self.grid_off()) / bl) * bl if bl else t
+
+    def floor_beat(self, t):
+        bl = self.beat_len()
+        return self.grid_off() + math.floor((t - self.grid_off()) / bl + 1e-6) * bl if bl else t
+
+    def Q(self, t):
+        return max(0.0, self.nearest_beat(t)) if self.cfg["quantize"] and self.beat_len() else t
+
+    # ── motor ──
+    def apply_rate(self):
+        r = self.rate()
+        self.deck.tempo = r
+        self.deck.pitch = 1.0 if self.keylock else r
+        self.deck.keylock = self.keylock
+
+    def seek(self, s):
+        if not self.track:
             return
-        self.set_status("LOADING...")
-        self.analyzing = True
-        self.overlay = None
+        s = clamp(s, 0, self.track["dur"] - 0.01)
+        self.deck.seek(s * SR)
+
+    def play(self):
+        if not self.track:
+            return
+        if self.deck.ended or (not self.reverse and self.deck.pos >= self.deck.n - 2):
+            self.deck.seek(0)
+        self.deck.ended = False
+        self.deck.playing = True
+        self.playing = True
+
+    def pause(self):
+        self.deck.playing = False
+        self.playing = False
+
+    def toggle_play(self):
+        if not self.track:
+            self.toast("Primero carga una rola: SELECT → Música")
+            return
+        self.pop_btn("START")
+        # como en un CDJ: si suena porque mantienes CUE (o un hotcue con gate), PLAY lo deja sonando
+        if self.cue_preview or self.gate >= 0:
+            self.cue_preview, self.gate = False, -1
+            if not self.playing:
+                self.play()
+            return
+        self.pause() if self.playing else self.play()
+
+    def set_loop_deck(self):
+        self.deck.loop = (self.loop["a"] * SR, self.loop["b"] * SR) if self.loop["on"] else None
+
+    # ── música ──
+    def refresh_lib(self):
+        paths = A.list_music(self.cfg["music_dir"])
+        old = {it["path"]: it for it in self.lib}
+        lib = []
+        for p in paths:
+            it = old.get(p)
+            if not it:
+                artist, title = A.parse_name(p)
+                it = {"path": p, "artist": artist, "title": title}
+                c = self.cache.get(p)
+                if c.get("av") == A.ANALYSIS_V:
+                    it.update(bpm=c.get("bpm"), key=c.get("key"), offset=c.get("offset"), analyzed=True)
+            lib.append(it)
+        self.lib = lib
+        self.lib_sel = clamp(self.lib_sel, 0, max(0, len(lib) - 1))
+
+    def analyzer(self):
+        """Analiza en segundo plano las rolas que todavía no tienen BPM y key."""
+        while self.running:
+            it = next((x for x in self.lib if not x.get("analyzed") and not x.get("failed")), None)
+            if not it or self.loading:
+                time.sleep(0.5)
+                continue
+            it["busy"] = True
+            try:
+                d = A.decode(it["path"])
+                r = A.analyze(d)
+                del d
+                it.update(bpm=r.get("bpm"), key=r.get("key"), offset=r.get("offset"), analyzed=True)
+                self.cache.put(it["path"], **r)
+                if self.track and self.track["item"] is it:
+                    self.track.update(bpm=r.get("bpm"), key=r.get("key"), offset=r.get("offset"), analyzing=False)
+            except Exception as e:  # noqa: BLE001
+                print("[analysis]", it["path"], e, flush=True)
+                it["failed"] = True
+            it["busy"] = False
+
+    def load(self, it):
+        if self.loading:
+            return
+        self.pause()
+        self.loop["on"] = False
+        self.set_loop_deck()
+        self.tap_times, self.cue_preview, self.gate = [], False, -1
+        self.loading = True
+        self.toast("Cargando…")
 
         def job():
             try:
-                data, sr, ch = analysis.decode(path)
-                wave = analysis.build_wave(data)
+                d = A.decode(it["path"])
+                pk, ov, first = A.peaks(d)
+                r = None
+                if not it.get("analyzed"):
+                    r = A.analyze(d)
+                self.pending = ("ok", it, d, pk, ov, first, r)
             except Exception as e:  # noqa: BLE001
-                print("[load] error:", e)
-                self.pending = ("error", None)
-                return
-            self.pending = ("ok", (path, data, sr, ch, wave))
-            bpm = analysis.detect_bpm(data)
-            self.pending_bpm = bpm
-            key = analysis.detect_key(data)
-            self.pending_key = key
+                print("[load]", e, flush=True)
+                self.pending = ("error",)
 
-        self.pending = self.pending_bpm = self.pending_key = None
-        self.load_job = threading.Thread(target=job, daemon=True)
-        self.load_job.start()
+        threading.Thread(target=job, daemon=True).start()
 
     def poll_load(self):
-        if self.pending is not None:
-            kind, payload = self.pending
-            self.pending = None
-            if kind == "error":
-                self.set_status("ERROR")
-                self.analyzing = False
-                return
-            path, data, sr, ch, wave = payload
-            keep = (self.pitch_range, self.keylock)
-            self.reset_track_state()
-            self.pitch_range, self.keylock = keep
-            self.deck.load(data)
-            self.deck.direction = 1
-            self.apply_pitch(0.0)
-            self.dur = len(data) / SR
-            self.sr_orig, self.ch_orig = sr, ch
-            self.wave = wave
-            self.zoom = 1
-            self.analyzing = True
-            self.track_name = os.path.splitext(os.path.basename(path))[0].upper()
-            self.set_status("LOADED")
-            d = os.path.dirname(path)
-            if d:
-                self.cfg["last_dir"] = d
-                self.save_cfg()
-        if self.pending_bpm is not None:
-            self.bpm_auto = self.bpm = self.pending_bpm
-            self.pending_bpm = None
-        if self.pending_key is not None:
-            self.key = self.pending_key.upper()
-            self.pending_key = None
-            self.analyzing = False
-
-    def eject(self):
-        self.stop()
-        self.deck.load(None)
-        keep = (self.pitch_range, self.keylock)
-        self.reset_track_state()
-        self.pitch_range, self.keylock = keep
-        self.zoom = 1
-        self.set_status("READY")
-
-    # ── transport ──
-    def play(self):
-        if not self.loaded:
-            self.open_browser()
+        if not self.pending:
             return
-        self.deck.ended = False
-        self.deck.playing = True
-        self.paused = False
-        self.set_status("PLAYING")
-
-    def pause(self):
-        if self.deck.playing:
-            self.deck.playing = False
-            self.paused = True
-            self.set_status("PAUSED")
-
-    def stop(self):
-        self.deck.playing = False
-        self.paused = False
-        if self.loaded:
-            self.deck.seek(self.dur * SR if self.reverse else 0)
-        self.set_status("STOPPED")
-
-    def toggle_play(self):
-        if self.deck.playing:
-            self.pause()
+        p, self.pending = self.pending, None
+        self.loading = False
+        if p[0] == "error":
+            self.toast("No pude leer ese archivo")
+            return
+        _, it, d, pk, ov, first, r = p
+        if r:
+            it.update(bpm=r.get("bpm"), key=r.get("key"), offset=r.get("offset"), analyzed=True)
+            self.cache.put(it["path"], **r)
+        meta = self.cache.get(it["path"])
+        self.deck.load(d)
+        self.deck.direction = -1 if self.reverse else 1
+        self.track = {"item": it, "title": it["title"], "artist": it["artist"], "dur": len(d) / SR,
+                      "peaks": pk, "ov": ov, "first": first, "bpm": it.get("bpm"), "key": it.get("key"),
+                      "offset": it.get("offset"), "bpmTap": None, "analyzing": not it.get("analyzed")}
+        self.cue_manual = bool(meta.get("cueManual") and meta.get("cue") is not None)
+        if self.cue_manual:
+            self.cue = meta["cue"]
+        elif self.cfg["autoCue"]:
+            self.cue = max(0.0, it["offset"]) if it.get("offset") is not None else first
         else:
-            self.play()
+            self.cue = 0.0
+        hot = meta.get("hot") or []
+        self.hot = (list(hot) + [None] * 4)[:4]
+        self.apply_rate()
+        self.seek(self.cue)
+        self.screen_name = "deck"
+        self.toast(self.g.fit("UIB", (it["title"] or "Rola") + " cargada", 300))
 
-    def seek_to(self, s):
-        if self.loaded:
-            self.deck.seek(max(0.0, min(s, self.dur)) * SR)
+    def persist_cues(self):
+        if self.track:
+            self.cache.put(self.track["item"]["path"], cue=self.cue, cueManual=self.cue_manual, hot=self.hot)
 
+    # ── funciones del deck (las mismas de la web) ──
     def cue_press(self):
-        if not self.loaded:
-            return
-        if self.deck.playing:
-            self.seek_to(self.cue)
-            self.pause()
-            self.set_status("◀ CUE")
-        else:
-            c = self.cur()
-            if abs(c - self.cue) < 0.05:
-                self.cue_preview = True
-                self.play()
-                self.set_status("CUE PREVIEW")
-            else:
-                self.cue = c
-                self.set_status("CUE SET")
+        if not self.track:
+            self.toast("Primero carga una rola"); return
+        self.pop_btn("A")
+        p = self.pos_now()
+        if self.playing:
+            self.seek(self.cue); self.pause(); return
+        if abs(p - self.cue) < 0.04:
+            self.cue_preview = True; self.play(); return
+        self.cue = self.Q(p); self.cue_manual = True
+        self.seek(self.cue); self.persist_cues(); self.toast("CUE aquí")
 
     def cue_release(self):
         if self.cue_preview:
-            self.cue_preview = False
-            self.seek_to(self.cue)
-            self.pause()
-            self.set_status("◀ CUE")
+            self.cue_preview = False; self.pause(); self.seek(self.cue)
 
-    def toggle_reverse(self):
-        if not self.loaded:
+    def hot_press(self, i):
+        if not self.track:
+            self.toast("Primero carga una rola"); return
+        self.pop_btn("h%d" % i)
+        if "L2" in self.held:
+            if self.hot[i] is not None:
+                self.hot[i] = None; self.persist_cues(); self.toast(f"Hotcue {i + 1} borrado")
             return
-        self.reverse = not self.reverse
-        self.deck.direction = -1 if self.reverse else 1
-        self.set_status("REVERSE" if self.reverse else "FORWARD")
+        p = self.pos_now()
+        if self.hot[i] is None:
+            self.hot[i] = self.Q(p); self.persist_cues(); self.toast(f"Hotcue {i + 1} guardado"); return
+        if self.cfg["hotGate"]:
+            self.gate = i; self.seek(self.hot[i]); self.play(); return
+        target = self.hot[i]
+        if self.playing and self.cfg["quantize"] and self.beat_len():
+            target += p - self.nearest_beat(p)      # salta sin perder el ritmo
+        self.seek(target)
+        if not self.playing:
+            self.play()
 
-    # ── pitch / key lock (same mapping as 1.5) ──
-    def apply_pitch(self, pct):
-        self.pitch_pct = max(-self.pitch_range, min(self.pitch_range, round(pct, 1)))
-        self.deck.keylock = self.keylock
-        if self.keylock:
-            # Key Lock ON: tempo stays 1.0, pitch moves 1% = 1 semitone
-            self.deck.tempo = 1.0
-            self.deck.pitch = 2 ** (self.pitch_pct / 12)
-        else:
-            r = abs(self.rate())
-            self.deck.tempo = self.deck.pitch = r
+    def hot_release(self, i):
+        if self.gate == i:
+            self.gate = -1; self.pause(); self.seek(self.hot[i])
 
-    def displayed_bpm(self):
-        if self.bpm is None:
-            return None
-        return self.bpm if self.keylock else self.bpm * abs(self.rate())
+    def loop_label(self):
+        b = LOOP_SIZES[self.loop_idx]
+        return (f"1/{int(1 / b)}" if b < 1 else str(b)) + (" beat" if b == 1 else " de beat" if b < 1 else " beats")
+
+    def set_loop(self, a, b):
+        self.loop = {"on": True, "a": a, "b": min(b, self.track["dur"])}
+        self.set_loop_deck()
+        p, L = self.pos_now(), self.loop["b"] - a
+        if p > self.loop["b"] or p < a - 0.01:
+            self.seek(a + ((p - a) % L))
+
+    def loop_toggle(self):
+        if not self.track:
+            return
+        self.pop_btn("B")
+        if self.loop["on"]:
+            self.loop["on"] = False; self.set_loop_deck(); self.toast("Loop fuera"); return
+        bl = self.beat_len()
+        if not bl:
+            self.toast("Necesito el BPM para el loop"); return
+        p = self.pos_now()
+        a = max(0.0, self.floor_beat(p)) if self.cfg["quantize"] else p
+        self.set_loop(a, a + LOOP_SIZES[self.loop_idx] * bl)
+        self.toast("¡Loop de " + self.loop_label() + "!")
+
+    def loop_size(self, d):
+        self.loop_idx = clamp(self.loop_idx + d, 0, len(LOOP_SIZES) - 1)
+        self.pop_btn("L1" if d < 0 else "R1")
+        if self.loop["on"] and self.beat_len():
+            self.set_loop(self.loop["a"], self.loop["a"] + LOOP_SIZES[self.loop_idx] * self.beat_len())
+        self.toast("Loop " + self.loop_label())
+
+    def beat_jump(self, d):
+        bl = self.beat_len()
+        if not self.track or not bl:
+            self.toast("Necesito el BPM para saltar"); return
+        nb = max(1, LOOP_SIZES[self.loop_idx])
+        j = d * nb * bl
+        if self.loop["on"]:
+            self.loop["a"] += j; self.loop["b"] += j; self.set_loop_deck()
+        self.seek(self.pos_now() + j)
+        self.toast(("Salto +" if d > 0 else "Salto −") + f"{nb:g} beats")
+
+    def set_pitch(self, p):
+        r = self.cfg["pitchRange"]
+        self.pitch = round(clamp(p, -r, r), 2)
+        self.apply_rate()
 
     def toggle_keylock(self):
         self.keylock = not self.keylock
-        self.apply_pitch(self.pitch_pct)
-        self.set_status("KEY LOCK ON" if self.keylock else "KEY LOCK OFF")
+        self.apply_rate(); self.pop_btn("R2")
+        self.toast("Key lock: el tono no cambia" if self.keylock else "Key lock apagado: modo vinilo")
 
-    def cycle_range(self, d=1):
-        i = (RANGES.index(self.pitch_range) + d) % len(RANGES)
-        self.pitch_range = RANGES[i]
-        self.apply_pitch(0.0)
-        self.set_status(f"PITCH ±{self.pitch_range}%")
-
-    def bend(self, d):
-        if not self.loaded:
+    def toggle_reverse(self):
+        if not self.track:
             return
-        if d and not self.deck.playing:
-            self.play()
-        self.deck.bend = 1.05 if d > 0 else 0.95 if d < 0 else 1.0
+        self.reverse = not self.reverse
+        self.deck.direction = -1 if self.reverse else 1
+        self.pop_btn("X"); self.toast("Reversa" if self.reverse else "Hacia adelante")
 
-    # ── tap ──
+    def start_point(self):
+        t = self.track
+        if not t or not self.cfg["autoCue"]:
+            return 0.0
+        return max(0.0, t["offset"]) if t.get("offset") is not None else t["first"]
+
+    def restart(self):
+        if not self.track:
+            return
+        if self.loop["on"]:
+            self.loop["on"] = False; self.set_loop_deck()
+        self.seek(self.start_point()); self.pop_btn("Y"); self.toast("Al inicio de la rola")
+
+    def restart_press(self):
+        if not self.track:
+            self.toast("Primero carga una rola"); return
+        if not self.playing:
+            self.restart(); return
+        self.toast("Mantén Y para reiniciar")
+
     def tap(self):
-        now = time.time()
-        if self.last_tap and now - self.last_tap < 3.0:
-            self.taps.append(now - self.last_tap)
-            self.taps = self.taps[-8:]
-            avg = sum(self.taps) / len(self.taps)
-            bpm = round(60 / avg * 10) / 10
-            self.bpm = bpm
-            self.tap_val = round(bpm)
-            self.tap_info = f"TAP {len(self.taps) + 1} — {round(bpm)} BPM"
+        self.pop_btn("L2")
+        t = now()
+        self.tap_times = [x for x in self.tap_times if t - x < 2200] + [t]
+        if len(self.tap_times) >= 3 and self.track:
+            ts = self.tap_times
+            d = (ts[-1] - ts[0]) / (len(ts) - 1)
+            self.track["bpmTap"] = round(60000 / d / self.rate(), 1)
+            if self.track.get("offset") is None:
+                self.track["offset"] = self.pos_now() % (60 / self.track["bpmTap"])
+            self.toast(f"TAP {self.track['bpmTap'] * self.rate():.1f} BPM")
         else:
-            self.taps = []
-            self.tap_val = None
-            self.tap_info = "KEEP TAPPING..."
-        self.last_tap = now
+            self.toast("Sigue tocando L2…")
 
-    def tap_auto(self):
-        self.taps, self.last_tap, self.tap_val = [], 0.0, None
-        self.tap_info = "TAP TO SET MANUAL BPM"
-        self.bpm = self.bpm_auto
-        self.set_status("AUTO BPM")
+    # ── botones ──
+    def shift(self):
+        return "SELECT" in self.held
 
-    # ── loops ──
-    def loop_toggle(self):
-        if not self.loaded:
+    def press(self, b):
+        if b in self.held:
             return
-        if self.loop_on:
-            self.loop_on, self.loop_beats = False, None
-            self.sync_loop()
-            self.set_status("LOOP OFF")
+        self.held[b] = {"t": now(), "shift": self.shift() and b != "SELECT"}
+        self.press_t, self.last_raw = now(), b
+        if now() - self.splash_t < 1300:
+            self.splash_t = 0
             return
-        if not self.bpm:
-            self.set_status("NO BPM YET")
+        if b == "SELECT":
+            self.sel_used = False
             return
-        c = self.cur()
-        self.loop_in = c
-        self.loop_out = min(c + 60 / self.bpm * self.loop_size, self.dur)
-        self.loop_beats = self.loop_size
-        self.loop_on = True
-        self.sync_loop()
-        if not self.deck.playing:
-            self.play()
-        self.set_status(f"LOOP {beats_label(self.loop_size)} BEATS")
-
-    def loop_resize(self, d):
-        if self.loop_on and self.loop_beats is not None and self.loop_in is not None and self.loop_out is not None:
-            nb = self.loop_beats * (2 if d > 0 else 0.5)
-            if nb < 0.5:
-                self.set_status("MIN LOOP: 1/2 BEAT")
-                return
-            if nb > 16:
-                self.set_status("MAX LOOP: 16 BEATS")
-                return
-            ln = self.loop_out - self.loop_in
-            self.loop_out = min(self.loop_in + (ln * 2 if d > 0 else ln / 2), self.dur)
-            self.loop_beats = self.loop_size = nb
-            self.sync_loop()
-            sym = "×2" if d > 0 else "÷2"
-            self.set_status(f"LOOP {sym} = {beats_label(nb)} BEAT{'' if nb == 1 else 'S'}")
-        else:
-            i = max(0, min(len(LOOP_SIZES) - 1, LOOP_SIZES.index(self.loop_size) + (1 if d > 0 else -1)))
-            self.loop_size = LOOP_SIZES[i]
-            self.set_status(f"LOOP SIZE {beats_label(self.loop_size)}")
-
-    def loop_set_in(self):
-        if self.loaded:
-            self.loop_in, self.loop_beats = self.cur(), None
-            self.sync_loop()
-            self.set_status("LOOP IN SET")
-
-    def loop_set_out(self):
-        if self.loaded:
-            self.loop_out, self.loop_beats = self.cur(), None
-            self.loop_on = True
-            self.sync_loop()
-            if not self.deck.playing:
-                self.play()
-            self.set_status("LOOP OUT SET")
-
-    def loop_clear(self):
-        self.loop_in = self.loop_out = self.loop_beats = None
-        self.loop_on = False
-        self.sync_loop()
-        self.set_status("LOOP CLEARED")
-
-    # ── hotcues ──
-    def hotcue(self, i, clear=False):
-        if not self.loaded:
-            return
-        if clear:
-            self.hotcues[i] = None
-            self.set_status(f"CUE {i + 1} CLEARED")
-        elif self.hotcues[i] is not None:
-            self.seek_to(self.hotcues[i])
-            if not self.deck.playing:
-                self.play()
-        else:
-            self.hotcues[i] = self.cur()
-            self.set_status(f"CUE {i + 1} SET")
-
-    # ── overlays ──
-    def open_browser(self):
-        if not os.path.isdir(self.br_dir):
-            self.br_dir = self.music_dir
-        self.refresh_browser()
-        self.overlay = "browser"
-
-    def refresh_browser(self):
-        dirs, files = analysis.list_dir(self.br_dir)
-        self.br_entries = ([("..", True)] if os.path.dirname(self.br_dir) != self.br_dir else [])
-        self.br_entries += [(d, True) for d in dirs] + [(f, False) for f in files]
-        self.br_idx = 0
-
-    def open_wizard(self):
-        self.overlay = "wizard"
-        self.wiz_idx = 0
-        self.wiz_map = {}
-        self.wiz_block = time.time() + 0.6
-        self.axis_rest = {}
-        for ji, j in enumerate(self.ctl.joys):
-            for a in range(j.get_numaxes()):
-                self.axis_rest[a] = round(j.get_axis(a))
-
-    def menu_items(self):
-        return [
-            ("KEY LOCK", "ON" if self.keylock else "OFF"),
-            ("PITCH RANGE", f"±{self.pitch_range}%"),
-            ("PITCH RESET", ""),
-            ("REVERSE", "ON" if self.reverse else "OFF"),
-            ("TIME", "ELAPSED" if self.time_mode == "elapsed" else "REMAIN"),
-            ("ZOOM 1:1", ""),
-            ("AUTO BPM", ""),
-            ("EJECT", ""),
-            ("MAP CONTROLS", ""),
-            ("ABOUT", ""),
-            ("QUIT", ""),
-        ]
-
-    def menu_activate(self, d=0):
-        name = self.menu_items()[self.menu_idx][0]
-        if name == "KEY LOCK":
-            self.toggle_keylock()
-        elif name == "PITCH RANGE":
-            self.cycle_range(-1 if d < 0 else 1)
-        elif name == "PITCH RESET":
-            self.apply_pitch(0)
-            self.set_status("PITCH 0")
-        elif name == "REVERSE":
-            self.toggle_reverse()
-        elif name == "TIME":
-            self.time_mode = "remain" if self.time_mode == "elapsed" else "elapsed"
-        elif name == "ZOOM 1:1":
-            self.zoom = 1
-            self.set_status("ZOOM 1x")
-        elif d == 0:
-            if name == "AUTO BPM":
-                self.tap_auto()
-            elif name == "EJECT":
-                self.eject()
-                self.overlay = None
-            elif name == "MAP CONTROLS":
-                self.open_wizard()
-            elif name == "ABOUT":
-                self.overlay = "about"
-            elif name == "QUIT":
-                self.running = False
-
-    # ── input dispatch ──
-    def on_button(self, b, down):
-        held = self.ctl.held
-        now = time.time()
-        if self.overlay == "wizard":
-            return
-        # SELECT+START = quit (actions for these two fire on release)
-        if b in ("SELECT", "START"):
-            other = "START" if b == "SELECT" else "SELECT"
-            if down and held.get(other):
-                self.running = False
-            if down:
-                self.combo_used = bool(held.get(other))
-                return
-            if self.combo_used:
-                return
-        if self.overlay:
-            self.overlay_button(b, down)
-            return
-        shift, hot = held.get("L1"), held.get("R1")
-
-        if not down:
-            if b == "B":
-                self.cue_release()
-            if b in ("LEFT", "RIGHT"):
-                if self.seek_dir:
-                    self.seek_dir = 0
-                self.bend(0)
-            if b in ("UP", "DOWN"):
-                self.pitch_dir = 0
-            if b == "SELECT":
-                if held.get("L1"):
-                    self.eject()
-                else:
-                    self.open_browser()
+        if self.shift():
+            self.sel_used = True
+        if self.sub == "test":
             if b == "START":
-                self.overlay, self.menu_idx = "menu", 0
+                self.sub = None
             return
+        if b == "START":
+            if self.shift():
+                self.running = False
+            else:
+                self.toggle_play()
+            return
+        {"deck": self.deck_press, "musica": self.lib_press, "ajustes": self.set_press, "info": self.info_press}[self.screen_name](b)
 
-        if hot and b in HOTCUE_KEYS:
-            self.hotcue(HOTCUE_KEYS[b], clear=bool(shift))
+    def release(self, b):
+        h = self.held.pop(b, None)
+        if not h:
             return
-        if shift:
-            if b in ("LEFT", "RIGHT"):
-                d = -1 if b == "LEFT" else 1
-                self.seek_dir = d
-                self.seek_to(self.cur() + d * 0.08)
-                self.seek_next = now + 0.08
+        if b == "SELECT":
+            if not self.sel_used and now() - h["t"] < 600 and not self.sub:
+                self.next_screen()
+            return
+        if self.screen_name != "deck":
+            return
+        if b == "A" and not h["shift"]:
+            self.cue_release()
+        if b in HOT_KEYS and h["shift"]:
+            self.hot_release(HOT_KEYS.index(b))
+        if b in ("LEFT", "RIGHT") and not h["shift"]:
+            self.bend = 1.0; self.deck.bend = 1.0
+
+    def next_screen(self):
+        i = SCREENS.index(self.screen_name)
+        self.screen_name = SCREENS[(i + 1) % len(SCREENS)]
+        self.confirm = None
+        self.bend = 1.0; self.deck.bend = 1.0
+        if self.screen_name == "musica":
+            self.refresh_lib()
+
+    def deck_press(self, b):
+        if self.shift():
+            if b in HOT_KEYS:
+                self.hot_press(HOT_KEYS.index(b))
             elif b == "UP":
-                self.zoom = min(self.zoom * 2, 32)
-                self.set_status(f"ZOOM {self.zoom}x")
+                self.zoom = clamp(self.zoom - 1, 0, len(ZOOMS) - 1); self.toast(f"Zoom {ZOOMS[self.zoom]} s")
             elif b == "DOWN":
-                self.zoom = max(self.zoom // 2, 1)
-                self.set_status(f"ZOOM {self.zoom}x")
-            elif b == "A":
-                self.toggle_reverse()
-            elif b == "B":
-                self.apply_pitch(0)
-                self.set_status("PITCH 0")
-            elif b == "X":
-                self.loop_clear()
-            elif b == "Y":
-                self.tap_auto()
-            elif b == "L2":
-                self.loop_set_in()
+                self.zoom = clamp(self.zoom + 1, 0, len(ZOOMS) - 1); self.toast(f"Zoom {ZOOMS[self.zoom]} s")
+            elif b == "L1":
+                self.beat_jump(-1)
+            elif b == "R1":
+                self.beat_jump(1)
             elif b == "R2":
-                self.loop_set_out()
+                self.set_pitch(0); self.pop_btn("R2"); self.toast("Pitch a 0")
+            elif b == "L2":
+                self.toast("Borrar: mantén SHIFT + L2 y toca la letra")
             return
         if b == "A":
-            self.toggle_play()
-        elif b == "B":
             self.cue_press()
-        elif b == "X":
+        elif b == "B":
             self.loop_toggle()
+        elif b == "X":
+            self.toggle_reverse()
         elif b == "Y":
-            self.tap()
-        elif b in ("LEFT", "RIGHT"):
-            self.bend(-1 if b == "LEFT" else 1)
-        elif b in ("UP", "DOWN"):
-            self.pitch_dir = 1 if b == "UP" else -1
-            self.apply_pitch(self.pitch_pct + 0.1 * self.pitch_dir)
-            self.pitch_next, self.pitch_held_t = now + 0.3, now
+            self.restart_press()
+        elif b == "UP":
+            self.set_pitch(self.pitch + self.cfg["pitchStep"]); self.pop_btn("UP")
+        elif b == "DOWN":
+            self.set_pitch(self.pitch - self.cfg["pitchStep"]); self.pop_btn("DOWN")
+        elif b == "L1":
+            self.loop_size(-1)
+        elif b == "R1":
+            self.loop_size(1)
         elif b == "L2":
-            self.loop_resize(-1)
+            self.tap()
         elif b == "R2":
-            self.loop_resize(1)
+            self.toggle_keylock()
 
-    def overlay_button(self, b, down):
-        if not down:
-            if b in ("UP", "DOWN"):
-                self.nav_dir = 0
-            if b in ("SELECT", "START"):
-                self.overlay = None
-            return
-        now = time.time()
-        if self.overlay == "about":
-            if b in ("A", "B"):
-                self.overlay = None
-        elif self.overlay == "menu":
-            n = len(self.menu_items())
-            if b in ("UP", "DOWN"):
-                self.menu_idx = (self.menu_idx + (1 if b == "DOWN" else -1)) % n
-            elif b == "A":
-                self.menu_activate(0)
-            elif b in ("LEFT", "RIGHT"):
-                self.menu_activate(-1 if b == "LEFT" else 1)
-            elif b == "B":
-                self.overlay = None
-        elif self.overlay == "browser":
-            n = len(self.br_entries)
-            if b in ("UP", "DOWN") and n:
-                self.nav_dir = 1 if b == "DOWN" else -1
-                self.br_idx = (self.br_idx + self.nav_dir) % n
-                self.nav_next = now + 0.3
-            elif b in ("LEFT", "RIGHT") and n:
-                self.br_idx = max(0, min(n - 1, self.br_idx + (10 if b == "RIGHT" else -10)))
-            elif b == "A" and n:
-                name, is_dir = self.br_entries[self.br_idx]
-                if is_dir:
-                    self.br_dir = os.path.dirname(self.br_dir) if name == ".." else os.path.join(self.br_dir, name)
-                    self.refresh_browser()
+    def hold_tick(self):
+        t = now()
+        if self.screen_name == "deck" and self.track and not self.sub:
+            for b in ("UP", "DOWN"):
+                h = self.held.get(b)
+                if not h or h["shift"]:
+                    continue
+                age = t - h["t"]
+                if age > 350 and t - h.get("last", 0) > 70:
+                    h["last"] = t
+                    k = 5 if age > 1500 else 1
+                    self.set_pitch(self.pitch + (1 if b == "UP" else -1) * self.cfg["pitchStep"] * k)
+            for b in ("LEFT", "RIGHT"):
+                h = self.held.get(b)
+                if not h:
+                    continue
+                d, age = (1 if b == "RIGHT" else -1), t - h["t"]
+                if h["shift"]:
+                    if t - h.get("last", 0) > 60:
+                        h["last"] = t
+                        self.seek(self.pos_now() + d * min(4, 0.3 + age / 600))
                 else:
-                    self.load(os.path.join(self.br_dir, name))
-            elif b == "B":
-                parent = os.path.dirname(self.br_dir)
-                if parent != self.br_dir:
-                    self.br_dir = parent
-                    self.refresh_browser()
+                    amt = self.cfg["bendAmt"] / 100 * min(1, 0.4 + age / 700)
+                    self.bend = 1 + d * amt
+                    self.deck.bend = self.bend
+            hy = self.held.get("Y")
+            if hy and not hy["shift"] and not hy.get("done") and self.playing and t - hy["t"] > 500:
+                hy["done"] = True; self.restart()
+            l2 = self.held.get("L2")
+            if l2 and not l2["shift"] and not l2.get("long") and t - l2["t"] > 900:
+                l2["long"] = True
+                if self.track:
+                    self.track["bpmTap"] = None; self.tap_times = []; self.toast("BPM automático")
+        if self.screen_name in ("musica", "ajustes"):
+            for b in ("UP", "DOWN"):
+                h = self.held.get(b)
+                if h and t - h["t"] > 380 and t - h.get("last", 0) > 90:
+                    h["last"] = t
+                    (self.lib_press if self.screen_name == "musica" else self.set_press)(b, True)
+
+    # ── pantalla Música ──
+    def lib_press(self, b, rep=False):
+        n = len(self.lib)
+        if b == "UP":
+            if n:
+                self.lib_sel = (self.lib_sel - 1) % n
+            return
+        if b == "DOWN":
+            if n:
+                self.lib_sel = (self.lib_sel + 1) % n
+            return
+        if rep:
+            return
+        if b == "B":
+            self.screen_name = "deck"; return
+        if b == "X":
+            self.refresh_lib(); self.toast("Lista actualizada"); return
+        if not n or b != "A":
+            return
+        it = self.lib[self.lib_sel]
+        if self.playing and not (self.confirm and self.confirm[0] == "load" and now() - self.confirm[1] < 2500):
+            self.confirm = ("load", now()); self.toast("Está sonando: A otra vez para cargar"); return
+        self.confirm = None
+        self.load(it)
+
+    # ── pantalla Ajustes ──
+    SETTINGS = [
+        ("pitchRange", "Rango de pitch", [6, 8, 10, 16, 50], lambda v: f"±{v} %", "Hasta dónde sube o baja la velocidad con ↑ ↓. Para house ±8 % alcanza; ±50 % para jugar."),
+        ("pitchStep", "Paso del pitch", [0.02, 0.05, 0.1, 0.5], lambda v: f"{v:g} %", "Cuánto cambia el pitch con cada toque de ↑ ↓. Si mantienes el botón, va más rápido."),
+        ("bendAmt", "Fuerza del empujón", [2, 4, 8], lambda v: f"±{v} %", "Qué tan fuerte empujan ← → para emparejar los beats a mano (como tocar el plato)."),
+        ("hotGate", "Hotcues", [False, True], lambda v: "Con gate" if v else "Sin gate", "Sin gate: el hotcue salta y sigue sonando. Con gate: suena solo mientras lo mantienes y al soltar regresa al punto."),
+        ("quantize", "Cuantizar", [True, False], lambda v: "Sí" if v else "No", "El CUE, los hotcues, los loops y los saltos caen justo en el beat y no se pierde el ritmo."),
+        ("keyStyle", "Mostrar key como", ["camelot", "clasica", "openkey"], lambda v: {"camelot": "Camelot (10A)", "clasica": "Key (Bm)", "openkey": "Open Key (3m)"}[v], "Camelot: números vecinos mezclan bien (10A con 9A, 11A y 10B). Key: la nota y si es mayor o menor. Lo que no elijas sale chiquito abajo."),
+        ("bpmRange", "Rango de BPM", ["auto", "60-120", "70-140", "80-160", "90-180"], lambda v: "Automático" if v == "auto" else v.replace("-", "–"), "Si una rola sale al doble o a la mitad, elige el rango de tu género. House 80–160, lo-fi y hip-hop 60–120."),
+        ("timeMode", "Tiempo", ["restante", "transcurrido"], lambda v: "Restante" if v == "restante" else "Transcurrido", "Qué reloj ves en grande: lo que falta para que acabe la rola o lo que lleva."),
+        ("autoCue", "CUE automático", [True, False], lambda v: "Sí" if v else "No", "Al cargar una rola, el CUE se pone en el primer golpe (el primer punto amarillo del grid). INICIO (Y) también regresa ahí."),
+        ("_test", "Probar botones", None, None, "Muestra qué botón estás presionando. START para salir."),
+        ("_map", "Volver a mapear botones", None, None, "Si un botón no responde o hace otra cosa, vuelve a decirle a MKPLAY cuál es cuál."),
+        ("_reset", "Valores de fábrica", None, None, "Regresa todos los ajustes a como venían."),
+    ]
+
+    def set_press(self, b, rep=False):
+        n = len(self.SETTINGS)
+        if b == "UP":
+            self.set_sel = (self.set_sel - 1) % n; return
+        if b == "DOWN":
+            self.set_sel = (self.set_sel + 1) % n; return
+        if rep:
+            return
+        if b == "B":
+            self.screen_name = "deck"; return
+        k, _, vals, _, _ = self.SETTINGS[self.set_sel]
+        if vals is None:
+            if b != "A":
+                return
+            if k == "_test":
+                self.sub = "test"
+            elif k == "_map":
+                self.open_wizard()
+            elif k == "_reset":
+                if not (self.confirm and self.confirm[0] == "reset" and now() - self.confirm[1] < 2500):
+                    self.confirm = ("reset", now()); self.toast("A otra vez para confirmar"); return
+                keep = self.cfg.get("music_dir")
+                self.cfg = dict(DEFAULTS); self.cfg["music_dir"] = keep
+                self.save_cfg(); self.set_pitch(self.pitch); self.confirm = None
+                self.toast("Listo: valores de fábrica")
+            return
+        if b in ("LEFT", "RIGHT", "A"):
+            i = vals.index(self.cfg[k]) if self.cfg[k] in vals else 0
+            i = (i + (-1 if b == "LEFT" else 1)) % len(vals)
+            self.cfg[k] = vals[i]
+            self.save_cfg()
+            if k == "pitchRange":
+                self.set_pitch(self.pitch)
+
+    def info_press(self, b):
+        if b == "Y":
+            self.sub = "test"
+        elif b == "B":
+            self.screen_name = "deck"
+
+    # ── mapeo de botones ──
+    def open_wizard(self):
+        self.wiz = {"i": 0, "map": {}, "block": time.time() + 0.6, "rest": {}}
+        for j in self.ctl.joys:
+            for a in range(j.get_numaxes()):
+                self.wiz["rest"][a] = round(j.get_axis(a))
 
     def wizard_event(self, ev):
-        if ev.type == pygame.KEYDOWN and ev.key == pygame.K_ESCAPE:
-            self.overlay = None
+        w = self.wiz
+        if time.time() < w["block"]:
             return
-        if time.time() < self.wiz_block:
+        d = Controls.describe(ev, w["rest"])
+        if d is None or d in w["map"].values():
             return
-        d = Controls.describe(ev, self.axis_rest)
-        if d is None or d in self.wiz_map.values():
-            return
-        self.wiz_map[BUTTONS[self.wiz_idx]] = d
-        self.wiz_idx += 1
-        self.wiz_block = time.time() + 0.35
-        if self.wiz_idx >= len(BUTTONS):
-            self.ctl.map = self.wiz_map
-            self.ctl.save()
+        w["map"][BUTTONS[w["i"]]] = d
+        w["i"] += 1
+        w["block"] = time.time() + 0.35
+        if w["i"] >= len(BUTTONS):
+            self.ctl.map = w["map"]; self.ctl.save()
             self.ctl.held = {b: False for b in BUTTONS}
-            self.overlay = None
-            self.set_status("CONTROLS SAVED")
+            self.wiz = None
+            self.toast("Botones guardados")
 
-    # ── per-frame ──
-    def update(self):
-        now = time.time()
-        self.poll_load()
-        if self.deck.ended:
-            self.deck.ended = False
-            self.stop()
-        if self.seek_dir and now >= self.seek_next:
-            self.seek_to(self.cur() + self.seek_dir * 0.4)
-            self.seek_next = now + 0.08
-        if self.pitch_dir and now >= self.pitch_next:
-            step = 0.5 if now - self.pitch_held_t > 1.5 and self.pitch_range >= 50 else 0.1
-            self.apply_pitch(self.pitch_pct + step * self.pitch_dir)
-            self.pitch_next = now + 0.04
-        if self.overlay == "browser" and self.nav_dir and now >= self.nav_next and self.br_entries:
-            self.br_idx = (self.br_idx + self.nav_dir) % len(self.br_entries)
-            self.nav_next = now + 0.06
+    # ───────────────────────── dibujo ─────────────────────────
+    def pop_scale(self, k):
+        t = self.pop.get(k)
+        if not t:
+            return 0
+        d = now() - t
+        return 0 if d > 220 else 3 * (1 - d / 220)
 
-    # ── drawing ──
-    def box(self, rect, border, fill=None, w=1):
-        if fill is not None:
-            pygame.draw.rect(self.canvas, fill, rect)
-        pygame.draw.rect(self.canvas, border, rect, w)
-
-    def draw(self):
-        c, T = self.canvas, self.txt
-        c.fill(BLACK)
-        cur = self.cur() if self.loaded else 0.0
-        prog = (cur / self.dur) if self.dur else 0.0
-        playing = self.deck.playing
-
-        # top bar
-        pygame.draw.rect(c, G, (0, 0, W, 18))
-        T.draw(c, "MKPLAY", 20, BLACK, (8, 9), spacing=4, anchor="midleft")
-        T.draw(c, VERSION, 13, (40, 110, 20), (W // 2, 9), spacing=2, anchor="center")
-        T.draw(c, self.status, 16, BLACK, (W - 8, 9), spacing=2, anchor="midright")
-
-        # info bar
-        pygame.draw.rect(c, (2, 2, 2), (0, 18, W, 14))
-        x = 10
-        for lbl, val in (("DUR ", fmt_short(self.dur) if self.loaded else "--:--"),
-                         ("SR ", f"{self.sr_orig / 1000:.1f}K" if self.sr_orig else "---"),
-                         ("CH ", ("ST" if self.ch_orig == 2 else "MN") if self.ch_orig else "-")):
-            r = T.draw(c, lbl, 13, GD, (x, 25), anchor="midleft")
-            r = T.draw(c, val, 13, G, (r.right, 25), anchor="midleft")
-            x = r.right + 14
-        tm = "ELAPSED" if self.time_mode == "elapsed" else "REMAIN"
-        tms = T.render(tm, 12, GD, 2)
-        r = tms.get_rect(midright=(W - 12, 25))
-        self.box(r.inflate(8, 2), GK)
-        c.blit(tms, r)
-        kl = "KEY LOCK: " + ("ON" if self.keylock else "OFF")
-        kc = CY if self.keylock else GD
-        ks = T.render(kl, 12, kc, 2)
-        kr = ks.get_rect(midright=(r.left - 16, 25))
-        self.box(kr.inflate(8, 2), kc)
-        c.blit(ks, kr)
-        if self.analyzing and int(time.time() * 2.5) % 2 == 0:
-            T.draw(c, "ANALYZING...", 12, GD, (kr.left - 14, 25), spacing=2, anchor="midright")
-        pygame.draw.line(c, GK, (0, 32), (W, 32))
-
-        # time row
-        ts = fmt(cur) if self.time_mode == "elapsed" else "-" + fmt(self.dur - cur)
-        col = G if playing else (AM if self.paused else GD)
-        surf = T.render(ts, 72, col, 3)
-        if col != GD and self.cfg.get("glow", True):
-            c.blit(glow(surf, col), (6, 32), special_flags=pygame.BLEND_ADD)
-        c.blit(surf, (10, 36))
-        rx = W - 10
-        T.draw(c, "BPM", 11, GD, (rx, 36), spacing=3, anchor="topright")
-        bpm = self.displayed_bpm()
-        T.draw(c, f"{bpm:.1f}" if bpm else "---", 34, AM, (rx, 42), spacing=2, anchor="topright")
-        T.draw(c, "KEY", 11, GD, (rx, 72), spacing=3, anchor="topright")
-        T.draw(c, self.key or "---", 24, CY, (rx, 79), spacing=2, anchor="topright")
-        pygame.draw.line(c, GD, (0, 104), (W, 104))
-
-        # track name (marquee)
-        pygame.draw.rect(c, (3, 3, 3), (0, 105, W, 18))
-        name = self.track_name or "NO FILE LOADED"
-        ncol = G if self.track_name else GD
-        ns = T.render(name, 19, ncol, 2)
-        area = pygame.Rect(10, 105, W - 20, 18)
-        c.set_clip(area)
-        if ns.get_width() > area.width:
-            gap = 40
-            span = ns.get_width() + gap
-            off = int((time.time() - self.t0) * 27) % span
-            c.blit(ns, (area.x - off, 105))
-            c.blit(ns, (area.x - off + span, 105))
+    def header(self, title, sub, no_face=False):
+        g = self.g
+        g.rect(0, 0, LW, 46, YEL)
+        tx = 14 if no_face else 54
+        if not no_face:
+            g.image(g.face[INK], 6, 3, 40, "faceK40")
+        g.txt("DISP", tx, 3, g.fit("DISP", title, 384 - tx), INK)
+        if sub:
+            g.txt("SMALL", tx + 1, 29, g.fit("SMALL", sub, 384 - tx), mix(INK, 0.75, YEL))
+        b = self.bpm_now()
+        g.txtR("DISP", LW - 50, 3, (str(round(b)) if abs(b - round(b)) < 0.05 else f"{b:.1f}") if b else "---", INK)
+        g.txtR("SMALL", LW - 50, 29, "bpm", mix(INK, 0.75, YEL))
+        pp = 2 if now() - self.pop.get("START", 0) < 140 else 0
+        g.disc(LW - 25, 23, 15 + pp, INK)
+        if self.playing:
+            g.rect(LW - 30, 16, 4, 14, YEL); g.rect(LW - 23, 16, 4, 14, YEL)
         else:
-            c.blit(ns, (area.x, 105))
-        c.set_clip(None)
-        pygame.draw.line(c, GK, (0, 123), (W, 123))
+            g.tri([(LW - 29, 15), (LW - 29, 31), (LW - 16, 23)], YEL)
 
-        # waveform
-        self.draw_wave(pygame.Rect(0, 124, W, 88), prog)
-        T.draw(c, f"ZOOM {self.zoom}x", 11, GD, (6, 126), spacing=2)
-        pygame.draw.line(c, GD, (0, 212), (W, 212))
-
-        # progress
-        pb = pygame.Rect(10, 216, W - 20, 8)
-        self.box(pb, GD, GK)
-        pygame.draw.rect(c, G, (pb.x + 1, pb.y + 1, int((pb.w - 2) * prog), pb.h - 2))
-        pygame.draw.line(c, GD, (0, 228), (W, 228))
-
-        # transport indicators
-        held = self.ctl.held
-        cells = [(1.3, "CUE", AM, held.get("B") and not held.get("L1") and not held.get("R1")),
-                 (2.0, "⏸ PAUSE" if playing else "▶ PLAY", G, playing),
-                 (1.0, "◀◀", G, self.seek_dir < 0),
-                 (1.0, "▶▶", G, self.seek_dir > 0),
-                 (1.0, "REV", G, self.reverse)]
-        tot = sum(w for w, *_ in cells)
-        x0, gap, avail = 10, 5, W - 20 - 5 * 4
-        for wgt, label, colr, active in cells:
-            w = int(avail * wgt / tot)
-            r = pygame.Rect(x0, 232, w, 22)
-            if active:
-                self.box(r, colr, colr)
-                T.draw(c, label, 17, BLACK, r.center, spacing=1, anchor="center")
-            else:
-                dim = colr if label in ("CUE",) or "PLAY" in label else (60, 60, 60)
-                self.box(r, dim if label != "CUE" else AM, BLACK)
-                T.draw(c, label, 17, dim, r.center, spacing=1, anchor="center")
-            x0 += w + gap
-
-        # hotcues
-        pygame.draw.rect(c, (4, 4, 4), (0, 258, W, 40))
-        T.draw(c, "HOT CUES — R1 + ←↑→↓ / Y X A B · L1+R1+BTN: CLEAR", 11, GD, (10, 259), spacing=1)
-        cw = (W - 20 - 7 * 4) // 8
-        for i, hc in enumerate(self.hotcues):
-            r = pygame.Rect(10 + i * (cw + 4), 271, cw, 24)
-            colr = CUE_COLORS[i]
-            on = hc is not None
-            self.box(r, colr if on else (24, 24, 24), (10, 10, 10) if on else (8, 8, 8))
-            T.draw(c, str(i + 1), 11, colr if on else (50, 50, 50), (r.centerx, r.y + 1), anchor="midtop")
-            T.draw(c, fmt_short(hc) if on else "--:--", 13, colr if on else (40, 40, 40), (r.centerx, r.bottom - 1), anchor="midbottom")
-        pygame.draw.line(c, GD, (0, 298), (W, 298))
-
-        # pitch row
-        pygame.draw.rect(c, (8, 8, 8), (0, 299, W, 44))
-        T.draw(c, "PITCH", 11, GD, (10, 309), spacing=3, anchor="midleft")
-        rr = T.draw(c, f"±{self.pitch_range}%", 14, AM, (52, 309), anchor="midleft")
-        self.box(rr.inflate(6, 0), AM)
-        bar = pygame.Rect(rr.right + 12, 307, W - rr.right - 12 - 90, 4)
-        self.box(bar, GD, GK)
-        pygame.draw.line(c, GD, (bar.centerx, bar.y - 4), (bar.centerx, bar.bottom + 3))
-        px = bar.x + int((self.pitch_pct + self.pitch_range) / (2 * self.pitch_range) * bar.w)
-        pygame.draw.rect(c, G, (px - 2, bar.y - 5, 5, 14))
-        sign = "+" if self.pitch_pct >= 0 else ""
-        T.draw(c, f"{sign}{self.pitch_pct:.1f}%", 19, AM, (W - 10, 309), spacing=1, anchor="midright")
-        # tap + loop
-        r = T.draw(c, "TAP", 13, (60, 60, 60) if not self.taps else CY, (10, 331), spacing=2, anchor="midleft")
-        r = T.draw(c, str(self.tap_val) if self.tap_val else "---", 15, CY, (r.right + 8, 331), spacing=2, anchor="midleft")
-        T.draw(c, self.tap_info, 11, GD, (r.right + 10, 331), spacing=1, anchor="midleft")
-        lp = f"LOOP {beats_label(self.loop_beats if self.loop_on and self.loop_beats else self.loop_size)}: " + ("ON" if self.loop_on else "OFF")
-        ls = T.render(lp, 13, G if self.loop_on else (70, 70, 70), 2)
-        lr = ls.get_rect(midright=(W - 12, 331))
-        self.box(lr.inflate(8, 2), GD if self.loop_on else (34, 34, 34))
-        c.blit(ls, lr)
-        pygame.draw.line(c, GD, (0, 343), (W, 343))
-
-        # hints
-        pygame.draw.rect(c, (4, 4, 4), (0, 344, W, 40))
-        if held.get("R1"):
-            lines = ["HOTCUES  ← 1  ↑ 2  → 3  ↓ 4   Y 5  X 6  A 7  B 8",
-                     "PRESS: GO (OR SET IF EMPTY)   + L1: CLEAR"]
-            colr = CY
-        elif held.get("L1"):
-            lines = ["SHIFT  ←→ SEEK  ↑↓ ZOOM  A REV  B PITCH 0  X LOOP CLEAR",
-                     "Y AUTO BPM  L2 LOOP IN  R2 LOOP OUT  SELECT EJECT"]
-            colr = AM
+    def footer(self, hints):
+        g, y = self.g, LH - 18
+        if now() < self.toast_until:
+            g.txt("UIB", 12, y - 2, g.fit("UIB", self.toast_s, 440), YEL)
         else:
-            lines = ["A PLAY  B CUE  X LOOP  Y TAP  ←→ BEND  ↑↓ PITCH  L2/R2 LOOP",
-                     "L1 SHIFT  R1 HOTCUES  SELECT LOAD  START MENU"]
-            colr = GD
-        for i, ln in enumerate(lines):
-            T.draw(c, ln, 13, colr, (W // 2, 355 + i * 15), spacing=1, anchor="center")
+            g.txt("SMALL", 12, y, g.fit("SMALL", hints, 448), mix(PAPER, 0.6))
+        cur = SCREENS.index(self.screen_name)
+        for i in range(4):
+            g.disc(LW - 50 + i * 12, y + 6, 3.5 if i == cur else 2.5, YEL if i == cur else mix(PAPER, 0.35))
 
-        if self.overlay:
-            self.draw_overlay()
-        if self.cfg.get("scanlines", True):
-            c.blit(self.scan, (0, 0))
+    def pill(self, x, y, label, on):
+        g = self.g
+        w = g.tw("SMALLB", label) + 14
+        g.rrect(x, y, w, 15, 7.5, YEL if on else mix(PAPER, 0.1))
+        g.txt("SMALLB", x + 7, y + 3, label, INK if on else mix(PAPER, 0.5))
+        return w
 
-        if self.scale == 1:
-            self.screen.blit(c, self.offset)
+    def key_text(self, k):
+        return A.notation(k, self.cfg["keyStyle"])
+
+    def draw_deck(self):
+        g, t, p = self.g, self.track, self.pos_now()
+        self.header((t["title"] or "Rola") if t else "Sin rola",
+                    f"{t['artist'] or 'MKPLAY'}   {fmt_len(t['dur'])}" if t else "SELECT → Música para cargar una", True)
+        # tiempo
+        rem = self.cfg["timeMode"] == "restante"
+        tv = (t["dur"] - p if rem else p) if t else 0
+        g.txt("SMALL", 14, 54, "restante" if rem else "transcurrido", mix(PAPER, 0.55))
+        main = ("-" if rem and t else "") + f"{int(tv // 60)}:{int(tv % 60):02d}"
+        g.txt("BIG", 12, 64, main, PAPER if t else mix(PAPER, 0.3))
+        g.txt("DISP", 16 + g.tw("BIG", main), 75, f".{int((tv % 1) * 10)}", mix(PAPER, 0.5 if t else 0.2))
+        # key
+        g.txtC("SMALL", LW / 2, 54, "key", mix(PAPER, 0.55))
+        if not t or t.get("key") is None:
+            g.txtC("DISP", LW / 2, 64, "···" if t and t["analyzing"] else "--", mix(PAPER, 0.35))
+            if t and t["analyzing"]:
+                g.txtC("SMALL", LW / 2, 88, "escuchando la rola…", mix(PAPER, 0.5))
         else:
-            self.screen.blit(pygame.transform.scale(c, (W * self.scale, H * self.scale)), self.offset)
-        pygame.display.flip()
+            semis = 0 if self.keylock else round(12 * math.log2(self.rate()))
+            k = A.transpose(t["key"], semis)
+            sub = A.notation(k, "camelot") if self.cfg["keyStyle"] == "clasica" else A.long_name(k)
+            g.txtC("DISP", LW / 2, 64, self.key_text(k), YEL)
+            g.txtC("SMALL", LW / 2, 88, sub + (f"  ({'+' if semis > 0 else ''}{semis} st)" if semis else ""), mix(PAPER, 0.7))
+        # pitch
+        if self.bend != 1:
+            g.txtR("SMALLB", 500, 54, f"bend {'+' if self.bend > 1 else '−'}{abs(self.bend - 1) * 100:.1f} %", YEL)
+        else:
+            g.txtR("SMALL", 500, 54, f"pitch ±{self.cfg['pitchRange']} %", mix(PAPER, 0.55))
+        g.txtR("DISP", 500, 64, f"{'+' if self.pitch >= 0 else '−'}{abs(self.pitch):.2f} %", PAPER if self.pitch == 0 else YEL)
+        N, fx0, fx1, cy, v = 25, 384, 500, 96, self.pitch / self.cfg["pitchRange"]
+        for i in range(N):
+            u = i / (N - 1) * 2 - 1
+            x = fx0 + (fx1 - fx0) * i / (N - 1)
+            on = (0 <= u <= v + 1e-6) if v >= 0 else (v - 1e-6 <= u <= 0)
+            center = i == (N - 1) // 2
+            lit = on and self.pitch != 0
+            g.disc(x, cy, 2.6 if center else 2.2 if on else 1.5, YEL if lit else mix(PAPER, 0.8 if center else 0.25))
+        g.disc(fx0 + (fx1 - fx0) * (v + 1) / 2, cy, 4, PAPER)
+        if self.bend != 1:
+            vb = clamp((self.pitch + (self.bend - 1) * 100) / self.cfg["pitchRange"], -1.15, 1.15)
+            g.disc(fx0 + (fx1 - fx0) * (vb + 1) / 2, cy, 3, YEL)
+        # Q + contador del compás
+        py = 108
+        if self.cfg["quantize"]:
+            self.pill(14, py, "Q", True)
+        bi = self.beat_idx(p) if t and self.beat_len() and t.get("offset") is not None else -1
+        bb = int(math.floor(bi + 0.02)) % 4 if bi >= -0.02 else -1
+        cw, cg = 18, 5
+        cx0 = LW / 2 - (4 * cw + 3 * cg) / 2
+        for i in range(4):
+            g.rrect(cx0 + i * (cw + cg), py + 4, cw, 7, 2, YEL if i == bb else mix(PAPER, 0.18))
+        self.draw_wave(t, p)
+        self.draw_overview(t, p)
+        self.draw_controls(t)
+        self.footer("SHIFT   A B X Y hotcues   ←→ buscar   ↑↓ zoom   L1 R1 saltar   R2 pitch 0   L2 + letra borra"
+                    if self.shift() else "↑↓ pitch   mantén SELECT = SHIFT   toca SELECT = otra pantalla   SELECT + START salir")
 
-    def draw_wave(self, rect, prog):
-        c = self.canvas
-        pygame.draw.rect(c, BLACK, rect)
-        if self.wave is None:
-            for x in range(0, rect.w, 28):
-                pygame.draw.line(c, GK, (x, rect.y), (x, rect.bottom - 1))
-            pygame.draw.line(c, GK, (0, rect.centery), (rect.w, rect.centery))
+    def draw_wave(self, t, p):
+        g = self.g
+        y0, h = 130, 84
+        cy = y0 + h / 2
+        bg = mix(PAPER, 0.04)
+        g.rect(0, y0, LW, h, bg)
+        if not t:
+            for x in range(8, LW, 8):
+                g.disc(x, cy, 1, mix(PAPER, 0.25))
+            g.txtC("UI", LW / 2, cy - 22, "Carga una rola para empezar", mix(PAPER, 0.6))
+            g.txtC("SMALL", LW / 2, cy + 12, "SELECT → Música", mix(PAPER, 0.4))
             return
-        Wd, Hd = rect.w, rect.h
-        win = 1 / self.zoom
-        ws = max(0.0, min(prog - win / 2, 1 - win))
-        played_x = int((prog - ws) / win * Wd)
-        L = len(self.wave)
-        idx = ((ws + np.arange(Wd) / Wd * win) * L).astype(np.int64)
-        idx = np.clip(idx, 0, L - 1)
-        vals = np.maximum.reduceat(self.wave, idx)
-        amp = Hd / 2
-        bh = np.maximum(2, (vals * amp * 0.9).astype(np.int32))
-        ys = np.abs(np.arange(Hd)[None, :] - amp)       # (1, H)
-        mask = ys < bh[:, None]                          # (W, H)
-        arr = np.zeros((Wd, Hd, 3), np.uint8)
-        played = (np.arange(Wd) < played_x)[:, None]
-        arr[mask & played] = G
-        arr[mask & ~played] = (26, 92, 10)
-        surf = pygame.Surface((Wd, Hd))
-        pygame.surfarray.blit_array(surf, arr)
-        c.blit(surf, rect.topleft)
-
-        def to_x(t):
-            n = t / self.dur
-            if n < ws or n > ws + win:
-                return None
-            return rect.x + int((n - ws) / win * Wd)
-
-        if self.loop_in is not None and self.loop_out is not None:
-            x1, x2 = to_x(self.loop_in), to_x(self.loop_out)
-            if x1 is not None and x2 is not None and x2 > x1:
-                ov = pygame.Surface((x2 - x1, Hd), pygame.SRCALPHA)
-                ov.fill((57, 255, 20, 26))
-                c.blit(ov, (x1, rect.y))
-                pygame.draw.line(c, G, (x1, rect.y), (x1, rect.bottom - 1))
-                pygame.draw.line(c, G, (x2, rect.y), (x2, rect.bottom - 1))
-        for i, hc in enumerate(self.hotcues):
+        win = ZOOMS[self.zoom]
+        pps, t0 = LW / win, p - win / 2
+        bps = SR / A.PEAK_BLK
+        bl, off = self.beat_len(), self.grid_off()
+        # onda en numpy: 1024 columnas reales
+        W, H = LW * S, h * S
+        ta = t0 + np.arange(W) * (win / W)
+        ia = np.clip(np.floor(ta * bps).astype(np.int64), 0, len(t["peaks"]) - 1)
+        ib = np.clip(np.ceil((ta + win / W) * bps).astype(np.int64), 1, len(t["peaks"]))
+        pk = t["peaks"]
+        m = np.maximum.reduceat(pk, ia)
+        m[-1] = pk[ia[-1]:max(ia[-1] + 1, ib[-1])].max()     # reduceat llega hasta el final en la última
+        m = np.where(ib > ia, m, pk[ia])
+        inside = (ta + win / W >= 0) & (ta <= t["dur"])
+        hh = np.where(inside, np.maximum(0.5, m * (h / 2 - 8)) * S, 0)
+        played = (ta > p) if self.reverse else (ta + win / W < p)
+        rows = np.abs(np.arange(H)[None, :] + 0.5 - H / 2)
+        mask = rows <= hh[:, None]
+        img = np.empty((W, H, 3), np.uint8)
+        img[:] = bg
+        if self.loop["on"]:
+            lm = (ta >= self.loop["a"]) & (ta <= self.loop["b"])
+            img[lm] = mix(YEL, 0.16, bg)
+        colw = np.where(played[:, None], 1, 0)
+        c_play, c_up = np.array(mix(PAPER, 0.3), np.uint8), np.array(YEL, np.uint8)
+        sel_p, sel_u = mask & (colw == 1), mask & (colw == 0)
+        img[sel_p] = c_play
+        img[sel_u] = c_up
+        surf = pygame.surfarray.make_surface(img)
+        self.canvas.blit(surf, (0, y0 * S))
+        # grid: línea suave por compás, punto por beat (desde el primer golpe)
+        if bl and t.get("offset") is not None:
+            k0 = max(0, math.ceil((t0 - off) / bl))
+            k1 = math.floor((t0 + win - off) / bl)
+            if k1 - k0 < 200:
+                for k in range(k0, k1 + 1):
+                    x = (off + k * bl - t0) * pps
+                    bar = k % 4 == 0
+                    if bar:
+                        g.rect(x - 0.25, y0, 0.5, h, mix(PAPER, 0.12, bg))
+                    g.disc(x, y0 + h - 4, 2.4 if bar else 1.4, YEL if bar else mix(PAPER, 0.5))
+        if self.loop["on"]:
+            for v in (self.loop["a"], self.loop["b"]):
+                g.rect((v - t0) * pps - 0.5, y0, 1, h, YEL)
+        for i, hc in enumerate(self.hot):
             if hc is None:
                 continue
-            x = to_x(hc)
-            if x is not None:
-                pygame.draw.rect(c, CUE_COLORS[i], (x - 1, rect.y, 2, Hd))
-                self.txt.draw(c, str(i + 1), 11, CUE_COLORS[i], (x + 3, rect.y + 1))
-        x = to_x(self.cue)
-        if x is not None:
-            pygame.draw.rect(c, AM, (x - 1, rect.y, 2, Hd))
-        pygame.draw.rect(c, RE, (rect.x + played_x - 1, rect.y, 2, Hd))
+            x = (hc - t0) * pps
+            if -8 < x < LW + 8:
+                g.rect(x - 0.5, y0, 1, h, mix(YEL, 0.7))
+                g.disc(x, y0 + 9, 7, YEL)
+                g.txtC("SMALLB", x, y0 + 4, str(i + 1), INK)
+        g.rect(LW / 2 - 0.75, y0 - 2, 1.5, h + 4, PAPER)
+        g.tri([(LW / 2 - 5, y0 - 4), (LW / 2 + 5, y0 - 4), (LW / 2, y0 + 2)], PAPER)
+        g.tri([(LW / 2 - 5, y0 + h + 4), (LW / 2 + 5, y0 + h + 4), (LW / 2, y0 + h - 2)], PAPER)
+        if t["analyzing"]:
+            g.txt("SMALL", 8, y0 + 4, "analizando BPM y key…", mix(PAPER, 0.7))
 
-    def modal(self, title, w, h):
-        c = self.canvas
-        dim = pygame.Surface((W, H), pygame.SRCALPHA)
-        dim.fill((0, 0, 0, 235))
-        c.blit(dim, (0, 0))
-        r = pygame.Rect(0, 0, w, h)
-        r.center = (W // 2, H // 2)
-        self.box(r, G, BG, 2)
-        pygame.draw.rect(c, G, (r.x, r.y, r.w, 20))
-        self.txt.draw(c, title, 19, BLACK, (r.x + 10, r.y + 10), spacing=4, anchor="midleft")
-        return r
+    def draw_overview(self, t, p):
+        g = self.g
+        x0, w, y0, h = 12, LW - 24, 222, 18
+        g.rrect(x0, y0, w, h, 6, mix(PAPER, 0.08))
+        if not t:
+            return
+        ov, n, px = t["ov"], len(t["ov"]), p / t["dur"]
+        if self.loop["on"]:
+            g.rect(x0 + self.loop["a"] / t["dur"] * w, y0, (self.loop["b"] - self.loop["a"]) / t["dur"] * w, h, mix(YEL, 0.25, mix(PAPER, 0.08)))
+        # la vista general se dibuja una vez por rola (dos colores) y luego solo se recorta
+        if t.get("_ov") is None:
+            surfs = []
+            for col in (mix(PAPER, 0.35), mix(YEL, 0.9)):
+                sf = pygame.Surface((int(w * S), int(h * S)))
+                sf.fill((0, 0, 0)); sf.set_colorkey((0, 0, 0))
+                for i in range(n):
+                    v = ov[i] * (h / 2 - 2)
+                    if v >= 0.3:
+                        x = (i + 0.5) / n * w
+                        pygame.draw.rect(sf, col, pygame.Rect(int((x - 0.4) * S), int((h / 2 - v) * S), max(1, int(0.8 * S)), max(1, int(v * 2 * S))))
+                surfs.append(sf)
+            t["_ov"] = surfs
+        played, up = t["_ov"]
+        cut = int(px * w * S)
+        X, Y = int(x0 * S), int(y0 * S)
+        if self.reverse:
+            self.canvas.blit(up, (X, Y), pygame.Rect(0, 0, cut, int(h * S)))
+            self.canvas.blit(played, (X + cut, Y), pygame.Rect(cut, 0, int(w * S) - cut, int(h * S)))
+        else:
+            self.canvas.blit(played, (X, Y), pygame.Rect(0, 0, cut, int(h * S)))
+            self.canvas.blit(up, (X + cut, Y), pygame.Rect(cut, 0, int(w * S) - cut, int(h * S)))
+        xc = x0 + self.cue / t["dur"] * w
+        g.tri([(xc - 4, y0 - 1), (xc + 4, y0 - 1), (xc, y0 + 5)], PAPER)
+        for i, hc in enumerate(self.hot):
+            if hc is None:
+                continue
+            x = x0 + hc / t["dur"] * w
+            g.disc(x, y0 + h + 6, 5, YEL)
+            g.txtC("SMALLB", x, y0 + h + 1.5, str(i + 1), INK)
+        g.rect(x0 + px * w - 1, y0 - 3, 2, h + 6, PAPER)
 
-    def draw_overlay(self):
-        c, T = self.canvas, self.txt
-        if self.overlay == "about":
-            r = self.modal("ABOUT MKPLAY", 320, 250)
-            T.draw(c, "MKPLAY", 40, G, (r.x + 18, r.y + 28), spacing=5)
-            T.draw(c, "DJ PLAYER SOFTWARE", 16, GD, (r.x + 18, r.y + 66), spacing=3)
-            pygame.draw.line(c, GD, (r.x + 18, r.y + 88), (r.right - 18, r.y + 88))
-            rows = [("VERSION", VERSION), ("CREATED BY", "MONOKROMO"), ("PRODUCT", "MKPLAY"),
-                    ("PLATFORM", "TRIMUI BRICK / KNULLI"), ("YEAR", "2025")]
-            for i, (a, b) in enumerate(rows):
-                T.draw(c, a, 15, GD, (r.x + 18, r.y + 94 + i * 16))
-                T.draw(c, b, 15, G, (r.x + 120, r.y + 94 + i * 16))
-            pygame.draw.line(c, GD, (r.x + 18, r.y + 180), (r.right - 18, r.y + 180))
-            for i, ln in enumerate(["© 2025 MONOKROMO. ALL RIGHTS RESERVED.",
-                                    "UNAUTHORIZED REPRODUCTION PROHIBITED.",
-                                    "MKPLAY IS A TRADEMARK OF MONOKROMO."]):
-                T.draw(c, ln, 12, GD, (r.x + 18, r.y + 186 + i * 14))
-        elif self.overlay == "menu":
-            items = self.menu_items()
-            r = self.modal("MENU", 300, 30 + len(items) * 20 + 16)
-            for i, (name, val) in enumerate(items):
-                y = r.y + 28 + i * 20
-                sel = i == self.menu_idx
-                if sel:
-                    pygame.draw.rect(c, GK, (r.x + 6, y - 1, r.w - 12, 19))
-                    T.draw(c, "▶", 16, G, (r.x + 12, y + 8), anchor="midleft")
-                T.draw(c, name, 17, G if sel else GD, (r.x + 28, y + 8), spacing=2, anchor="midleft")
-                if val:
-                    T.draw(c, val, 17, CY if sel else GD, (r.right - 14, y + 8), spacing=2, anchor="midright")
-            T.draw(c, "A SELECT · ←→ CHANGE · B CLOSE", 11, GD, (r.centerx, r.bottom - 8), spacing=1, anchor="center")
-        elif self.overlay == "browser":
-            r = self.modal("LOAD", 470, 330)
-            path = self.br_dir if len(self.br_dir) < 60 else "…" + self.br_dir[-58:]
-            T.draw(c, path.upper(), 13, GD, (r.x + 10, r.y + 26))
-            rows = 13
-            top = max(0, min(self.br_idx - rows // 2, len(self.br_entries) - rows))
-            if not self.br_entries:
-                T.draw(c, "NO AUDIO FILES HERE", 17, GD, (r.x + 14, r.y + 50))
-            for k, (name, is_dir) in enumerate(self.br_entries[top: top + rows]):
-                i = top + k
-                y = r.y + 44 + k * 20
-                sel = i == self.br_idx
-                if sel:
-                    pygame.draw.rect(c, GK, (r.x + 6, y - 1, r.w - 12, 19))
-                label = ("[" + name + "]") if is_dir else os.path.splitext(name)[0]
-                label = label.upper()
-                if len(label) > 50:
-                    label = label[:49] + "…"
-                T.draw(c, label, 17, (G if sel else GD) if not is_dir else (CY if sel else (0, 140, 140)),
-                       (r.x + 14, y + 8), spacing=1, anchor="midleft")
-            T.draw(c, "A OPEN/LOAD · B BACK · ←→ PAGE · SELECT CLOSE", 11, GD,
-                   (r.centerx, r.bottom - 8), spacing=1, anchor="center")
-        elif self.overlay == "wizard":
-            r = self.modal("MAP CONTROLS", 360, 170)
-            done = self.wiz_idx
-            T.draw(c, "PRESS", 17, GD, (r.centerx, r.y + 40), spacing=3, anchor="center")
-            name = BUTTONS[min(done, len(BUTTONS) - 1)]
-            T.draw(c, name, 48, G, (r.centerx, r.y + 80), spacing=5, anchor="center")
-            T.draw(c, f"{done + 1} / {len(BUTTONS)}", 15, AM, (r.centerx, r.y + 118), spacing=2, anchor="center")
-            T.draw(c, "D-PAD, A B X Y, L1 R1, L2 R2, SELECT, START", 11, GD,
-                   (r.centerx, r.y + 140), spacing=1, anchor="center")
-            T.draw(c, "ESC ON KEYBOARD: SKIP", 11, (60, 60, 60), (r.centerx, r.y + 154), spacing=1, anchor="center")
+    def chip(self, cx, y, label, hi, a=1.0):
+        g = self.g
+        w = g.tw("SMALLB", label) + 8
+        g.rrect(cx - w / 2, y, w, 12, 3, mix(YEL, a) if hi else mix(PAPER, 0.16 * a))
+        g.txtC("SMALLB", cx, y + 1.5, label, INK if hi else mix(PAPER, 0.75 * a))
 
-    # ── main loop ──
+    def button(self, x, y, w, h, label, on, key, pop=0.0, dim=False, fill=0.0):
+        g = self.g
+        a = 0.35 if dim else 1.0
+        if on:
+            g.rrect(x - pop, y - pop, w + pop * 2, h + pop * 2, 7, mix(YEL, a))
+        else:
+            g.rrect(x - pop, y - pop, w + pop * 2, h + pop * 2, 7, mix(PAPER, 0.08 * a))
+            g.rrect(x - pop, y - pop, w + pop * 2, h + pop * 2, 7, mix(PAPER, 0.18 * a), width=0.5)
+            if fill > 0:
+                g.rrect(x, y, max(14, w * fill), h, 7, mix(YEL, 0.5 * a))
+        kw = g.tw("SMALLB", key) + 8 if key else 0
+        g.txt("SMALLB", x + 7, y + h / 2 - 5, label, INK if on else mix(PAPER, 0.85 * a))
+        if key:
+            g.rrect(x + w - kw - 4, y + h / 2 - 6, kw, 12, 3, mix(INK, 0.85, mix(YEL, a)) if on else mix(PAPER, 0.16 * a))
+            g.txtC("SMALLB", x + w - 4 - kw / 2, y + h / 2 - 4.5, key, YEL if on else mix(PAPER, 0.75 * a))
+
+    def draw_controls(self, t):
+        g = self.g
+        sh = self.shift()
+        dele = sh and "L2" in self.held
+        blink = int(now() / 400) % 2 == 0
+        p = self.pos_now()
+        at_cue = bool(t) and not self.playing and abs(p - self.cue) < 0.05
+        cue_lit = self.cue_preview or at_cue
+        cue_blink = bool(t) and not self.playing and not at_cue
+        cx, px, cy, r = 34, 87, 284, 22
+        rc, rp = r + self.pop_scale("A"), r + self.pop_scale("START")
+        if cue_lit:
+            g.disc(cx, cy, rc, YEL)
+        else:
+            g.ring(cx, cy, rc, 2.5, mix(YEL, 0.3) if cue_blink and not blink else YEL)
+        g.txtC("UIB", cx, cy - 7, "CUE", INK if cue_lit else YEL)
+        if self.playing:
+            g.disc(px, cy, rp, YEL)
+            g.rect(px - 7, cy - 8, 5, 16, INK); g.rect(px + 2, cy - 8, 5, 16, INK)
+        else:
+            g.ring(px, cy, rp, 2.5, mix(YEL, 0.3) if t and not blink else YEL)
+            g.tri([(px - 6, cy - 9), (px - 6, cy + 9), (px + 9, cy)], YEL)
+        self.chip(cx, 314, "A", False, 0.4 if sh else 1)
+        self.chip(px, 314, "START", False)
+        # hotcues
+        g.txt("SMALLB", 122, 250, "HOT CUE", YEL if sh else mix(PAPER, 0.55))
+        if dele:
+            g.txt("SMALL", 122 + g.tw("SMALLB", "HOT CUE") + 6, 250, "borrar: toca la letra", YEL)
+        for i in range(4):
+            x, y, w, h = 122 + i * 50, 262, 44, 38
+            pp, is_set = self.pop_scale("h%d" % i), self.hot[i] is not None
+            if is_set:
+                g.rrect(x - pp, y - pp, w + pp * 2, h + pp * 2, 8, YEL)
+            else:
+                g.rrect(x, y, w, h, 8, mix(PAPER, 0.08))
+                g.rrect(x, y, w, h, 8, mix(PAPER, 0.18), width=0.5)
+            g.txtC("SMALLB", x + w / 2, y + 6, str(i + 1), mix(INK, 0.55, YEL) if is_set else mix(PAPER, 0.35))
+            g.txtC("UIB", x + w / 2, y + 19, ("borrar" if dele else fmt_len(self.hot[i])) if is_set else "—",
+                   INK if is_set else mix(PAPER, 0.3))
+            if self.gate == i:
+                g.rrect(x - 3, y - 3, w + 6, h + 6, 10, PAPER, width=1)
+            self.chip(x + w / 2, 305, "⇧" + HOT_KEYS[i], sh)
+        # loop
+        ly, lh = 324, 24
+        bs = LOOP_SIZES[self.loop_idx]
+        jb = max(1, bs)
+        self.button(122, ly, 66, lh, "LOOP", self.loop["on"], "B", self.pop_scale("B"), dim=sh)
+        self.button(194, ly, 44, lh, f"◀{jb:g}" if sh else "÷2", "L1" in self.held, "L1", self.pop_scale("L1"))
+        g.txtC("UIB", 266, ly + 2, f"1/{int(1 / bs)}" if bs < 1 else f"{bs:g}", YEL if self.loop["on"] else PAPER)
+        g.txtC("SMALL", 266, ly + 15, "salto" if sh else "beat" if bs == 1 else "beats", mix(PAPER, 0.5))
+        self.button(294, ly, 44, lh, f"{jb:g}▶" if sh else "×2", "R1" in self.held, "R1", self.pop_scale("R1"))
+        # funciones
+        c1, c2, bw = 348, 427, 77
+        hy = self.held.get("Y")
+        ry = bool(hy) and not hy["shift"]
+        rk = min(1, (now() - hy["t"]) / 500) if ry and self.playing else (1 if ry else 0)
+        self.button(c1, 262, bw, 24, "INICIO", rk >= 1, "Y", self.pop_scale("Y"), dim=sh, fill=rk)
+        self.button(c2, 262, bw, 24, "PITCH 0" if sh else "KEY LOCK", (not sh) and self.keylock, "R2", self.pop_scale("R2"))
+        self.button(c1, 292, bw, 24, "REV", self.reverse, "X", self.pop_scale("X"), dim=sh)
+        self.button(c2, 292, bw, 24, "BORRAR" if sh else "TAP", dele if sh else bool(t and t.get("bpmTap")), "L2", self.pop_scale("L2"))
+        hl, hr = self.held.get("LEFT"), self.held.get("RIGHT")
+        bl = bool(hl) and (hl["shift"] if sh else not hl["shift"])
+        br = bool(hr) and (hr["shift"] if sh else not hr["shift"])
+        self.button(c1, ly, bw, lh, "◀◀" if sh else "− BEND", bl, "←")
+        self.button(c2, ly, bw, lh, "▶▶" if sh else "BEND +", br, "→")
+
+    def draw_music(self):
+        g = self.g
+        busy = any(it.get("busy") for it in self.lib)
+        n = len(self.lib)
+        self.header("Música", (f"{n} rola" if n == 1 else f"{n} rolas") + ("   analizando…" if busy else "") if n else self.cfg["music_dir"], no_face=True)
+        if not n:
+            g.rrect(24, 70, LW - 48, 204, 16, YEL)
+            g.txt("DISP", 44, 82, "Todavía no hay rolas", INK)
+            g.txt("UI", 44, 112, "Pásalas por Wi-Fi desde tu compu:", mix(INK, 0.85, YEL))
+            ip = local_ip()
+            g.txt("DISP", 44, 132, f"smb://{ip}" if ip else "smb://KNULLI", INK)
+            g.txt("UIB", 44, 160, "carpeta  share  →  music", INK)
+            g.para("UI", 44, 186, LW - 96, 15, "Mac: Finder → Ir → Conectarse al servidor. Windows: escribe \\\\" + (ip or "KNULLI") + " en el Explorador. Usuario root. Si no conecta, activa SAMBA en Ajustes del sistema → Servicios.", mix(INK, 0.85, YEL))
+            g.txt("SMALL", 44, 252, "MP3, WAV, FLAC, AIFF, M4A, OGG · luego presiona X", mix(INK, 0.7, YEL))
+            self.footer("X actualizar   B volver al deck")
+            return
+        g.txtC("SMALL", 412, 54, "BPM", mix(PAPER, 0.6))
+        g.txtC("SMALL", 470, 54, "Key", mix(PAPER, 0.6))
+        rows, rh = 8, 33
+        first = clamp(self.lib_sel - 3, 0, max(0, n - rows))
+        for r in range(rows):
+            i = first + r
+            if i >= n:
+                break
+            it, y, cur = self.lib[i], 68 + r * rh, i == self.lib_sel
+            bgc = mix(PAPER, 0.1) if cur else INK
+            if cur:
+                g.rrect(8, y - 3, LW - 16, rh - 3, 10, bgc)
+            if self.track and self.track["item"] is it:
+                g.disc(18, y + 13, 4, YEL)
+            g.txt("UIB", 28, y, g.fit("UIB", it["title"] or os.path.basename(it["path"]), 340), mix(PAPER, 1 if cur else 0.7, bgc))
+            g.txt("UI", 28, y + 14, g.fit("UI", it["artist"] or os.path.basename(it["path"]), 340), YEL if cur else mix(PAPER, 0.45))
+            bb = it.get("bpm")
+            if bb and self.cfg["bpmRange"] != "auto":
+                lo, hi = map(float, self.cfg["bpmRange"].split("-"))
+                while bb < lo:
+                    bb *= 2
+                while bb >= hi:
+                    bb /= 2
+            bt = "···" if it.get("busy") else (str(round(bb)) if abs(bb - round(bb)) < 0.05 else f"{bb:.1f}") if bb else ("×" if it.get("failed") else "–")
+            g.txtC("UIB", 412, y + 6, bt, mix(PAPER, 1 if cur else 0.7, bgc))
+            kt = self.key_text(it["key"]) if it.get("key") is not None else ("···" if it.get("busy") else "–")
+            g.txtC("UIB", 470, y + 6, kt, YEL if cur else mix(PAPER, 0.7))
+        self.footer("A cargar   X actualizar lista   B volver   ↑↓ elegir")
+
+    def draw_settings(self):
+        g = self.g
+        self.header("Ajustes", "se guardan solos")
+        rows, rh, n = 8, 26, len(self.SETTINGS)
+        first = clamp(self.set_sel - 3, 0, n - rows)
+        for r in range(rows):
+            i = first + r
+            k, name, vals, fmt, _ = self.SETTINGS[i]
+            y, cur = 56 + r * rh, i == self.set_sel
+            bgc = mix(PAPER, 0.1) if cur else INK
+            if cur:
+                g.rrect(8, y - 2, LW - 16, rh - 3, 9, bgc)
+            g.txt("UIB", 20, y + 4, name, mix(PAPER, 1 if cur else 0.7, bgc))
+            if vals is not None:
+                v = g.fit("UIB", fmt(self.cfg[k]), 200)
+                vw = g.tw("UIB", v)
+                g.txtR("UIB", 476, y + 4, v, YEL if cur else mix(PAPER, 0.6))
+                if cur:
+                    g.tri([(476 - vw - 14, y + 10), (476 - vw - 8, y + 5), (476 - vw - 8, y + 15)], YEL)
+                    g.tri([(490, y + 10), (484, y + 5), (484, y + 15)], YEL)
+            else:
+                g.txtR("UIB", 490, y + 4, "A", YEL if cur else mix(PAPER, 0.4))
+        g.rrect(LW - 6, 56 + 206 * first / n, 3, 206 * rows / n, 1.5, mix(PAPER, 0.3))
+        _, name, _, _, desc = self.SETTINGS[self.set_sel]
+        g.rrect(12, 272, LW - 24, 76, 12, YEL)
+        g.txt("UIB", 24, 280, name, INK)
+        g.para("UI", 24, 297, LW - 52, 14, desc, mix(INK, 0.85, YEL))
+        self.footer("↑↓ elegir   ←→ cambiar   A cambiar   B volver")
+
+    def draw_info(self):
+        g = self.g
+        g.image(g.mk, LW / 2 - 170, 52, 340, "mk340")
+        g.txtC("DISP", LW / 2, 122, f"v{VERSION}  {PHASE}", YEL)
+        g.txtC("UI", LW / 2, 156, "Un reproductor para DJ en la palma de tu mano.", mix(PAPER, 0.8))
+        g.rrect(LW / 2 - 84, 186, 168, 36, 12, mix(PAPER, 0.1))
+        g.txtC("UIB", LW / 2, 191, "Probar botones", PAPER)
+        g.txtC("SMALL", LW / 2, 207, "Y para abrir", mix(PAPER, 0.55, mix(PAPER, 0.1)))
+        g.txtC("SMALL", LW / 2, 258, "hecho por", mix(PAPER, 0.45))
+        g.image(g.logo, LW / 2 - 75, 274, 150, "logo150")
+        g.txtC("SMALL", LW / 2, 312, "© 2026 Monokromo", mix(PAPER, 0.4))
+        self.footer("SELECT siguiente pantalla   SELECT + START salir")
+
+    def draw_test(self):
+        g = self.g
+        self.header("Botones", "presiona cualquier botón")
+        g.txtC("HUGE", LW / 2, 84, self.last_raw or "...", YEL)
+        x, y = 40, 182
+        for b in BUTTONS:
+            w = g.tw("UIB", b) + 22
+            if x + w > LW - 40:
+                x, y = 40, y + 32
+            on = b in self.held
+            g.rrect(x, y, w, 24, 12, YEL if on else mix(PAPER, 0.12))
+            g.txt("UIB", x + 11, y + 5, b, INK if on else PAPER)
+            x += w + 8
+        self.footer("START volver")
+
+    def draw_wizard(self):
+        g = self.g
+        self.header("Botones", "dile a MKPLAY cuál es cuál")
+        i = self.wiz["i"]
+        g.txtC("UI", LW / 2, 96, "Presiona", mix(PAPER, 0.6))
+        g.txtC("HUGE", LW / 2, 112, BUTTONS[i] if i < len(BUTTONS) else "", YEL)
+        g.txtC("SMALL", LW / 2, 180, f"{i + 1} de {len(BUTTONS)}", mix(PAPER, 0.5))
+        for j in range(len(BUTTONS)):
+            g.disc(LW / 2 - (len(BUTTONS) - 1) * 6 + j * 12, 206, 3, YEL if j < i else mix(PAPER, 0.25))
+        self.footer("Se guarda solo al terminar")
+
+    def draw_splash(self):
+        g = self.g
+        el = now() - self.splash_t
+        k = min(1, el / 420)
+        e = 1 - (1 - k) ** 3
+        g.rect(0, 0, LW, LH, INK)
+        w = 400
+        h = g.mk.get_height() * w / g.mk.get_width()
+        g.image(g.mk, LW / 2 - w / 2, 150 - h / 2 + 24 * (1 - e), w, "mk400")
+        if e > 0.5:
+            g.txtC("DISP", LW / 2, 214, f"v{VERSION}  {PHASE}", YEL)
+
+    def render(self):
+        self.canvas.fill(INK)
+        if now() - self.splash_t < 1300:
+            self.draw_splash()
+        elif self.wiz:
+            self.draw_wizard()
+        elif self.sub == "test":
+            self.draw_test()
+        else:
+            {"deck": self.draw_deck, "musica": self.draw_music, "ajustes": self.draw_settings, "info": self.draw_info}[self.screen_name]()
+        if self.canvas is not self.screen:
+            self.screen.blit(pygame.transform.smoothscale(self.canvas, self.screen.get_size()), (0, 0))
+        pygame.display.flip()
+
+    # ───────────────────────── bucle ─────────────────────────
+    def step(self):
+        for ev in pygame.event.get():
+            if ev.type == pygame.QUIT:
+                self.running = False
+            elif ev.type == pygame.JOYDEVICEADDED:
+                print("[input] joysticks:", self.ctl.open_joysticks(), flush=True)
+                if not self.ctl.has_mapping() and not self.wiz:
+                    self.open_wizard()
+            if self.wiz:
+                self.wizard_event(ev)
+                continue
+            if ev.type == pygame.KEYDOWN and ev.key == pygame.K_ESCAPE:
+                self.running = False
+            for name, down in self.ctl.translate(ev):
+                self.press(name) if down else self.release(name)
+        if self.deck.ended and self.playing:
+            self.playing = False
+            self.deck.ended = False
+            self.toast("Se acabó la rola")
+        self.poll_load()
+        self.hold_tick()
+        self.render()
+
     def run(self):
         while self.running:
-            for ev in pygame.event.get():
-                if ev.type == pygame.QUIT:
-                    self.running = False
-                elif ev.type == pygame.KEYDOWN and ev.key == pygame.K_ESCAPE and self.overlay != "wizard":
-                    if self.overlay:
-                        self.overlay = None
-                    else:
-                        self.running = False
-                elif ev.type == pygame.JOYDEVICEADDED:
-                    names = self.ctl.open_joysticks()
-                    print("[input] joysticks:", names)
-                    if not self.ctl.has_mapping() and self.overlay != "wizard":
-                        self.open_wizard()
-                if self.overlay == "wizard":
-                    self.wizard_event(ev)
-                    continue
-                # desktop shortcut: number keys = hotcues like 1.5
-                if ev.type == pygame.KEYDOWN and pygame.K_1 <= ev.key <= pygame.K_8 and not self.overlay:
-                    self.hotcue(ev.key - pygame.K_1, clear=bool(ev.mod & pygame.KMOD_SHIFT))
-                    continue
-                for name, down in self.ctl.translate(ev):
-                    self.on_button(name, down)
-            self.update()
-            self.draw()
+            self.step()
             self.clock.tick(30)
         self.audio.close()
         pygame.quit()
@@ -1111,7 +1375,6 @@ class App:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("file", nargs="?")
     ap.add_argument("--fullscreen", action="store_true")
     ap.add_argument("--music")
     App(ap.parse_args()).run()

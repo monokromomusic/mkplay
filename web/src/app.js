@@ -1,10 +1,10 @@
 'use strict';
 // ═══════════════════════════════════════════════════════════════════
-//  MKPLAY — deck de bolsillo para la TrimUI Brick (prototipo web)
+//  MKPLAY — un reproductor para DJ en la palma de tu mano (prototipo web)
 //  Diseño: el mismo sistema de AcidGen (512×384 lógicos a 2x = 1024×768)
 //  para que la pantalla se pueda portar 1:1 a la Brick.
 // ═══════════════════════════════════════════════════════════════════
-const VERSION = '0.4.1', PHASE = 'alpha';
+const VERSION = '0.4.3', PHASE = 'alpha';
 const LW = 512, LH = 384, S = 2;
 const YEL = '#FEDF08', INK = '#000000', PAPER = '#FFFFFF';
 const F = {
@@ -35,7 +35,7 @@ function para(f, x, y, w, lh, s, c, a) {
   for (const wd of words) { const t = ln ? ln + ' ' + wd : wd; if (tw(f, t) > w && ln) { txt(f, x, yy, ln, c, a); yy += lh; ln = wd; } else ln = t; }
   if (ln) txt(f, x, yy, ln, c, a);
 }
-// carita y logo de Monokromo (máscaras teñidas)
+// carita y logos (máscaras teñidas)
 const IMG = {};
 function loadImg(id) { return new Promise(r => { const i = new Image(); i.onload = () => r(i); i.src = document.getElementById(id).textContent.trim(); }); }
 function tint(img, c) {
@@ -44,6 +44,7 @@ function tint(img, c) {
   return o;
 }
 function face(x, y, s, c) { g.globalAlpha = 1; g.drawImage(c === YEL ? IMG.faceY : c === PAPER ? IMG.faceW : IMG.faceK, x, y, s, s); }
+function mkLogo(cx, y, w, a) { const im = IMG.mk, h = w * im.height / im.width; g.globalAlpha = a == null ? 1 : a; g.drawImage(im, cx - w / 2, y, w, h); g.globalAlpha = 1; return h; }
 function logo(cx, y, w, ink) { const im = ink ? IMG.logoK : IMG.logo; const h = w * im.height / im.width; g.globalAlpha = 1; g.drawImage(im, cx - w / 2, y, w, h); }
 
 // ───────────────────────── ajustes ─────────────────────────
@@ -124,9 +125,10 @@ function play() { if (!st.track) return; if (AC.state === 'suspended') AC.resume
 function pause() { deck('pause'); st.playing = false; }
 function togglePlay() {
   if (!st.track) { toast('Primero carga una rola: SELECT → Música'); return; }
-  st.cuePreview = false; st.gate = -1;
-  if (st.playing) pause(); else play();
   popBtn('START');
+  // como en un CDJ: si suena porque mantienes CUE (o un hotcue con gate), PLAY lo deja sonando
+  if (st.cuePreview || st.gate >= 0) { st.cuePreview = false; st.gate = -1; if (!st.playing) play(); return; }
+  if (st.playing) pause(); else play();
 }
 
 // ───────────────────────── beat grid ─────────────────────────
@@ -167,7 +169,7 @@ function addFiles(files) {
   return n;
 }
 async function decode(file) { const ab = await file.arrayBuffer(); return await AC.decodeAudioData(ab); }
-const ANALYSIS_V = 3, ENV_RATE = 2000;
+const ANALYSIS_V = 4, ENV_RATE = 2000;
 function peakEnv(buf) {   // pico cada 0.5 ms: lo mismo que dibuja la onda, para que el grid caiga en el golpe que ves
   const L = buf.getChannelData(0), R = buf.numberOfChannels > 1 ? buf.getChannelData(1) : L;
   const B = buf.sampleRate / ENV_RATE, n = Math.floor(L.length / B), e = new Float32Array(n);
@@ -774,7 +776,7 @@ function drawControls(t) {
 }
 
 function drawMusic() {
-  header('Música', st.lib.length ? st.lib.length + (st.lib.length === 1 ? ' rola' : ' rolas') + (analyzing ? '   analizando…' : '') : 'tus rolas para esta sesión');
+  header('Música', st.lib.length ? st.lib.length + (st.lib.length === 1 ? ' rola' : ' rolas') + (analyzing ? '   analizando…' : '') : 'tus rolas para esta sesión', true);
   if (!st.lib.length) {
     rrect(24, 90, LW - 48, 120, 16, YEL);
     txt(F.DISP, 44, 104, 'Todavía no hay rolas', INK);
@@ -825,10 +827,9 @@ function drawSettings() {
 }
 
 function drawInfo() {
-  const big = '64px Righteous', wMK = tw(big, 'MK'), wAll = tw(big, 'MKPLAY'), x0 = LW / 2 - wAll / 2;
-  txt(big, x0, 46, 'MK', PAPER); txt(big, x0 + wMK, 46, 'PLAY', YEL);
+  mkLogo(LW / 2, 52, 340);
   txtC(F.DISP, LW / 2, 122, 'v' + VERSION + '  ' + PHASE, YEL);
-  txtC(F.UI, LW / 2, 156, 'Un deck de bolsillo. Dos Bricks son dos CDJs. Hecho para jugar.', PAPER, 0.8);
+  txtC(F.UI, LW / 2, 156, 'Un reproductor para DJ en la palma de tu mano.', PAPER, 0.8);
   rrect(LW / 2 - 84, 186, 168, 36, 12, PAPER, 0.1);
   txtC(F.UIB, LW / 2, 191, 'Probar botones', PAPER);
   txtC(F.SMALL, LW / 2, 207, 'Y para abrir', PAPER, 0.55);
@@ -854,12 +855,11 @@ function drawTest() {
 }
 function drawSplash() {
   const el = now() - st.splashT, k = Math.min(1, el / 420), e = 1 - Math.pow(1 - k, 3);
-  rect(0, 0, LW, LH, YEL);
-  const s = 150 + 30 * e + (st.started ? 0 : Math.sin(el / 260) * 3);
-  face(LW / 2 - s / 2, 112 - s / 2 + 50 * (1 - e), s, INK);
-  logo(LW / 2, 228, 320, true);
-  txtC(F.UIB, LW / 2, 292, 'MKPLAY  v' + VERSION + ' ' + PHASE, INK, e);
-  if (el > 600) txtC(F.UI, LW / 2, 330, 'presiona cualquier botón', INK, 0.5 + 0.5 * Math.sin(el / 220));
+  rect(0, 0, LW, LH, INK);
+  const w = 380 + 20 * e, h = w * IMG.mk.height / IMG.mk.width;
+  mkLogo(LW / 2, 150 - h / 2 + 24 * (1 - e), w, e);
+  txtC(F.DISP, LW / 2, 214, 'v' + VERSION + '  ' + PHASE, YEL, e);
+  if (el > 600) txtC(F.UI, LW / 2, 316, 'presiona cualquier botón', PAPER, 0.35 + 0.35 * Math.sin(el / 220));
 }
 function drawDrop() {
   if (!st.dragOver) return;
@@ -895,7 +895,8 @@ function loop() {
   requestAnimationFrame(loop);
 }
 (async () => {
-  const [f, l] = await Promise.all([loadImg('img-face'), loadImg('img-logo')]);
+  const [f, l, mk] = await Promise.all([loadImg('img-face'), loadImg('img-logo'), loadImg('img-mklogo')]);
+  IMG.mk = mk;
   IMG.faceK = tint(f, INK); IMG.faceY = tint(f, YEL); IMG.faceW = tint(f, PAPER); IMG.logo = l; IMG.logoK = tint(l, INK);
   await Promise.all(['500 11px Rubik', '700 12px Rubik', '20px Righteous'].map(x => document.fonts.load(x)));
   st.splashT = now();

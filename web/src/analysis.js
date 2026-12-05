@@ -151,7 +151,7 @@ const MKA = (() => {
   function grid(env, rate, bpm, off0) {
     const n = env.length, T0 = 60 / bpm, W = Math.round(0.04 * rate), F = Math.round(0.01 * rate), R = Math.max(2, Math.round(0.003 * rate));
     const pts = [];
-    for (let k = Math.ceil(-off0 / T0); ; k++) {
+    for (let k = Math.floor(-off0 / T0); ; k++) {   // un beat antes: el primer golpe puede caer justo en 0
       const tk = off0 + k * T0, c = Math.round(tk * rate);
       if (c + W + F >= n) break;
       if (c + W < 0) continue;

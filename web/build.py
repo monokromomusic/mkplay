@@ -19,7 +19,7 @@ for s in (worklet, worker, app, analysis):
 html = rd('src/index.html')
 for k, v in {
     '__VERSION__': tag, '__RUBIK_M__': b64('assets/Rubik-Medium.woff'), '__RUBIK_B__': b64('assets/Rubik-Bold.woff'),
-    '__RIGHTEOUS__': b64('assets/Righteous.woff'), '__FACE__': b64('assets/carita.png'), '__LOGO__': b64('assets/logo.png'),
+    '__RIGHTEOUS__': b64('assets/Righteous.woff'), '__FACE__': b64('assets/carita.png'), '__LOGO__': b64('assets/logo.png'), '__MKLOGO__': b64('assets/mkplay-logo.png'),
     '__WORKLET__': worklet, '__WORKER__': worker, '__ANALYSIS__': analysis, '__CORE__': core, '__APP__': app,
 }.items():
     html = html.replace(k, v)

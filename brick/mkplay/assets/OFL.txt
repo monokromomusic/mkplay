@@ -1,4 +1,5 @@
-Copyright 2011, The VT323 Project Authors (peter.hull@oikoi.com)
+Rubik: Copyright 2015 The Rubik Project Authors (https://github.com/googlefonts/rubik)
+Righteous: Copyright (c) 2011 by Brian J. Bonislawsky DBA Astigmatic (AOETI), Reserved Font Name "Righteous"
 
 This Font Software is licensed under the SIL Open Font License, Version 1.1.
 This license is copied below, and is also available with a FAQ at:

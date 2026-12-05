@@ -1,14 +1,20 @@
-<p align="center"><img src="docs/img/deck.png" width="720" alt="MKPLAY"></p>
+<p align="center">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/mkplay-logo-white.png">
+  <img src="docs/img/mkplay-logo-black.png" width="440" alt="MKPLAY">
+</picture>
+</p>
 
-<h1 align="center">MKPLAY</h1>
-<p align="center"><b>Un deck de bolsillo. Dos Bricks son dos CDJs. Hecho para jugar.</b><br>
-Reproductor DJ de un solo deck para la TrimUI Brick, por <a href="https://github.com/monokromomusic">Monokromo</a>.</p>
+<p align="center"><b>Un reproductor para DJ en la palma de tu mano.</b><br>
+Un deck completo en la TrimUI Brick, por <a href="https://github.com/monokromomusic">Monokromo</a>.</p>
 
-<p align="center"><a href="https://monokromomusic.github.io/mkplay/"><b>▶ Pruébalo en tu navegador</b></a> · versión 0.4.1 alpha</p>
+<p align="center"><img src="docs/img/deck.png" width="720" alt="MKPLAY en la pantalla de la Brick"></p>
+
+<p align="center"><a href="https://monokromomusic.github.io/mkplay/"><b>▶ Pruébalo en tu navegador</b></a> · versión 0.4.3 alpha</p>
 
 ---
 
-MKPLAY convierte una consola de mano (TrimUI Brick con Knulli) en un deck de DJ: cargas una rola, ves su BPM y su key, y la mezclas con CUE, hotcues, loops y pitch. La idea viene de Ruckus en PSP: con dos consolas tienes dos CDJs. Todo se controla con los botones de la consola y la pantalla dice qué botón hace cada cosa, para que lo pueda usar cualquiera.
+MKPLAY es un reproductor para DJ que cabe en la palma de tu mano: convierte una consola (TrimUI Brick con Knulli) en un deck, cargas una rola, ves su BPM y su key, y la mezclas con CUE, hotcues, loops y pitch. La idea viene de Ruckus en PSP: con dos consolas tienes dos CDJs. Todo se controla con los botones de la consola y la pantalla dice qué botón hace cada cosa, para que lo pueda usar cualquiera.
 
 Este repositorio tiene el **prototipo web**, que dibuja exactamente la pantalla de la Brick (1024×768), y el **port para la Brick** en Python.
 
@@ -27,7 +33,7 @@ También puedes descargar [`docs/index.html`](docs/index.html) y abrirlo con dob
 
 - **Key lock de verdad** (time-stretch WSOLA): cambias la velocidad y el tono se queda igual. Sin key lock, modo vinilo.
 - **BPM con decimales y grid pegado a los golpes**: el primer beat del grid es el primer golpe de la rola y cada línea cae en el ataque del golpe (en pruebas, a menos de 1 ms). **Key** en Camelot (o en nota, o Open Key), con corrección de afinación para discos que no están en 440. La key se mueve si cambias el pitch sin key lock.
-- **CUE estilo CDJ**, 4 **hotcues** (con o sin gate), **loops** de 1/4 a 32 beats, **salto de beats**, **reversa**, **pitch bend**, **tap tempo**.
+- **CUE estilo CDJ** (mantén CUE para escuchar y presiona PLAY para dejarlo sonando), 4 **hotcues** (con o sin gate), **loops** de 1/4 a 32 beats, **salto de beats**, **reversa**, **pitch bend**, **tap tempo**.
 - **Cuantizar**: el CUE, los hotcues, los loops y los saltos caen en el golpe.
 - **INICIO**: regresa al primer golpe de la rola (si está sonando, hay que mantener el botón para no reiniciar sin querer).
 - Recuerda el CUE y los hotcues de cada rola.
@@ -66,11 +72,27 @@ web/         prototipo web
   assets/    fuentes y logo
   test/      pruebas de key lock, BPM/key, grid y de la app en Chrome
   build.py   arma todo en un solo HTML
-brick/       port a la TrimUI Brick (Python + pygame), todavía con el diseño 0.2
+brick/       versión para la TrimUI Brick (Python + pygame + numpy), con el mismo diseño que la web
 ```
 
 Para armar el HTML: `python3 web/build.py` (escribe `web/dist/` y `docs/index.html`).
 Pruebas: `node web/test/test_deck.js` (key lock), `node web/test/test_analysis.js` (BPM y key) y `node web/test/test_grid.js` (grid).
+
+## En la Brick
+
+1. Copia `brick/mkplay/` a `/userdata/roms/ports/mkplay/` y `brick/MKPLAY.sh` a `/userdata/roms/ports/`. Hace falta numpy para ARM64 en `mkplay/libs/`; ver [`brick/mkplay/README.md`](brick/mkplay/README.md).
+2. Abre MKPLAY desde **Ports**.
+
+### Pasar música (sin código)
+
+Lo más fácil es por Wi-Fi, con la carpeta compartida de Knulli:
+
+1. En la Brick: **Ajustes del sistema → Servicios → SAMBA** encendido.
+2. Mac: **Finder → Ir → Conectarse al servidor** → `smb://KNULLI` (o `smb://` + la IP de la Brick). Windows: escribe `\\KNULLI` en el Explorador.
+3. Usuario `root`; la contraseña sale en **Ajustes del sistema → Seguridad**.
+4. Abre `share` → `music` y arrastra tus canciones (MP3, WAV, FLAC, AIFF, M4A, OGG). En MKPLAY, presiona X en Música para actualizar.
+
+Si todavía no hay rolas, la pantalla de Música de MKPLAY muestra la IP de la Brick con estos pasos.
 
 ## Fases
 
@@ -83,5 +105,5 @@ Las versiones van como **0.x** hasta la **1.0**.
 ## Créditos y licencia
 
 © 2026 Monokromo. Todos los derechos reservados: el código se puede ver, pero no copiar, modificar ni distribuir sin permiso. Ver [LICENSE](LICENSE).
-Las tipografías Rubik, Righteous y VT323 son de sus autores y van con la SIL Open Font License; ver [THIRD_PARTY.md](THIRD_PARTY.md).
+Las tipografías Rubik y Righteous son de sus autores y van con la SIL Open Font License; ver [THIRD_PARTY.md](THIRD_PARTY.md).
 MKPLAY no está afiliado a TrimUI.
