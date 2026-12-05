@@ -85,14 +85,16 @@ Pruebas: `node web/test/test_deck.js` (key lock), `node web/test/test_analysis.j
 
 ### Pasar música (sin código)
 
-Lo más fácil es por Wi-Fi, con la carpeta compartida de Knulli:
+**Con la microSD, como una memoria:** apaga la Brick, saca la tarjeta y métela a tu compu (Knulli la deja en exFAT, así que Mac y Windows la abren sin instalar nada). Arrastra tus canciones a la carpeta `music`, expulsa la tarjeta y regrésala.
+
+**Por Wi-Fi, sin sacar nada:**
 
 1. En la Brick: **Ajustes del sistema → Servicios → SAMBA** encendido.
 2. Mac: **Finder → Ir → Conectarse al servidor** → `smb://KNULLI` (o `smb://` + la IP de la Brick). Windows: escribe `\\KNULLI` en el Explorador.
 3. Usuario `root`; la contraseña sale en **Ajustes del sistema → Seguridad**.
 4. Abre `share` → `music` y arrastra tus canciones (MP3, WAV, FLAC, AIFF, M4A, OGG). En MKPLAY, presiona X en Música para actualizar.
 
-Si todavía no hay rolas, la pantalla de Música de MKPLAY muestra la IP de la Brick con estos pasos.
+Si todavía no hay rolas, la pantalla de Música de MKPLAY muestra las dos formas, con la IP de la Brick.
 
 ## Fases
 

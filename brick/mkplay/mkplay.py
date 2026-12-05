@@ -1208,14 +1208,18 @@ class App:
         n = len(self.lib)
         self.header("Música", (f"{n} rola" if n == 1 else f"{n} rolas") + ("   analizando…" if busy else "") if n else self.cfg["music_dir"], no_face=True)
         if not n:
-            g.rrect(24, 70, LW - 48, 204, 16, YEL)
-            g.txt("DISP", 44, 82, "Todavía no hay rolas", INK)
-            g.txt("UI", 44, 112, "Pásalas por Wi-Fi desde tu compu:", mix(INK, 0.85, YEL))
+            g.txt("DISP", 24, 58, "Todavía no hay rolas", PAPER)
             ip = local_ip()
-            g.txt("DISP", 44, 132, f"smb://{ip}" if ip else "smb://KNULLI", INK)
-            g.txt("UIB", 44, 160, "carpeta  share  →  music", INK)
-            g.para("UI", 44, 186, LW - 96, 15, "Mac: Finder → Ir → Conectarse al servidor. Windows: escribe \\\\" + (ip or "KNULLI") + " en el Explorador. Usuario root. Si no conecta, activa SAMBA en Ajustes del sistema → Servicios.", mix(INK, 0.85, YEL))
-            g.txt("SMALL", 44, 252, "MP3, WAV, FLAC, AIFF, M4A, OGG · luego presiona X", mix(INK, 0.7, YEL))
+            # opción 1: la microSD como memoria
+            g.rrect(24, 92, LW - 48, 68, 14, YEL)
+            g.txt("UIB", 40, 102, "1  Con la microSD", INK)
+            g.para("UI", 40, 122, LW - 80, 15, "Apaga la Brick, mete la tarjeta a tu compu y arrastra tus canciones a la carpeta music. Expúlsala antes de sacarla.", mix(INK, 0.85, YEL))
+            # opción 2: por Wi-Fi
+            g.rrect(24, 168, LW - 48, 92, 14, mix(PAPER, 0.1))
+            g.txt("UIB", 40, 178, "2  Por Wi-Fi, sin sacar nada", PAPER)
+            g.txt("DISP", 40, 196, f"smb://{ip}" if ip else "smb://KNULLI", YEL)
+            g.para("UI", 40, 224, LW - 80, 15, "Carpeta share → music. Usuario root. Si no conecta, activa SAMBA en Ajustes del sistema → Servicios.", mix(PAPER, 0.7))
+            g.txt("SMALL", 24, 270, "MP3, WAV, FLAC, AIFF, M4A, OGG · luego presiona X", mix(PAPER, 0.5))
             self.footer("X actualizar   B volver al deck")
             return
         g.txtC("SMALL", 412, 54, "BPM", mix(PAPER, 0.6))

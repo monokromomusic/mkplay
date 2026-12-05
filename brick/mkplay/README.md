@@ -24,7 +24,11 @@ Se crean solos: `config.json` (ajustes), `cache.json` (BPM, key, CUE y hotcues d
   y copia la carpeta `libs/` junto con lo demás. `audio_test.py` y `brick_probe` sirven para revisar audio, video y botones.
 
 ## Pasar música (sin código)
-La forma más fácil es por Wi-Fi, con la carpeta compartida de Knulli:
+**Con la microSD, como una memoria:** apaga la Brick, saca la tarjeta y métela a tu compu. Knulli la deja en exFAT,
+así que Mac y Windows la abren sin instalar nada. Arrastra tus canciones a la carpeta `music` (puedes usar subcarpetas),
+expulsa la tarjeta antes de sacarla y regrésala a la Brick. Los archivos ocultos `._` que deja la Mac se ignoran solos.
+
+**Por Wi-Fi, sin sacar nada:**
 
 1. En la Brick: **Ajustes del sistema → Servicios → SAMBA** encendido (desde Knulli Gladiator II viene apagado).
 2. En la Mac: **Finder → Ir → Conectarse al servidor** y escribe `smb://KNULLI` o `smb://<IP de la Brick>`.
@@ -32,7 +36,7 @@ La forma más fácil es por Wi-Fi, con la carpeta compartida de Knulli:
 3. Si pide usuario: `root` y la contraseña que sale en **Ajustes del sistema → Seguridad**.
 4. Abre `share` → `music` y arrastra tus canciones. En MKPLAY, presiona **X** en Música para actualizar.
 
-Si todavía no hay rolas, la pantalla de Música muestra la IP de la Brick con estos pasos.
+Si todavía no hay rolas, la pantalla de Música muestra las dos formas, con la IP de la Brick.
 
 ## Controles (Deck)
 | Botón | Solo | Con SHIFT (mantener SELECT) |

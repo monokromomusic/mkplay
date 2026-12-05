@@ -5,7 +5,7 @@ con el mismo diseño y controles que la web (0.4.3 alpha).
 
 - `mkplay/` va en `/userdata/roms/ports/mkplay/`
 - `MKPLAY.sh` va suelto en `/userdata/roms/ports/`
-- La música va en `/userdata/music/` (por Wi-Fi: carpeta `share` → `music`)
+- La música va en `/userdata/music/`: carpeta `music` de la microSD, o `share` → `music` por Wi-Fi
 
 La carpeta `mkplay/libs/` (numpy para Python 3.12 ARM64) no está en el repo porque pesa
 mucho; cómo armarla, y cómo pasar música sin código, está en [`mkplay/README.md`](mkplay/README.md).
