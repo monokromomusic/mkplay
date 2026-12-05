@@ -244,6 +244,18 @@ class AudioOut:
             frames = len(mem) // 8
             mem[:] = self.deck.render(frames).astype(np.float32).tobytes()
 
+        # Primero: el dispositivo POR DEFECTO de SDL (en Knulli, ALSA "default" pasa por
+        # PipeWire, que mezcla todo). pygame no deja abrirlo sin nombre, así que se abre
+        # con SDL directo. Abrir la tarjeta por su nombre da "Device or resource busy".
+        try:
+            got = _sdl_init_audio(lib, explicit)
+            if self._open_default(lib):
+                self.mode, self.driver = "sdl2-default", got
+                print(f"[audio] driver: {got}  device: default", flush=True)
+                return
+        except Exception as e:  # noqa: BLE001
+            print(f"[audio] default device failed: {e}", flush=True)
+
         for drv in tries:
             try:
                 got = _sdl_init_audio(lib, drv)
@@ -251,10 +263,9 @@ class AudioOut:
             except Exception as e:  # noqa: BLE001
                 print(f"[audio] {drv or 'default'} failed: {e}", flush=True)
                 continue
-            if not names:
-                print(f"[audio] {got}: no output devices", flush=True)
-                continue
-            for name in names:          # try every device this driver lists
+            # Primero el dispositivo por defecto (en Knulli, ALSA "default" pasa por
+            # PipeWire, que mezcla todo); abrir la tarjeta directo da "Device or resource busy".
+            for name in list(names or []):
                 try:
                     self.dev = sdla.AudioDevice(
                         devicename=name, iscapture=False, frequency=SR,
@@ -262,11 +273,46 @@ class AudioOut:
                         allowed_changes=0, callback=cb)
                     self.dev.pause(0)
                     self.mode, self.driver = "sdl2-callback", got
-                    print(f"[audio] driver: {got}  device: {name}", flush=True)
+                    print(f"[audio] driver: {got}  device: {name or 'default'}", flush=True)
                     return
                 except Exception as e:  # noqa: BLE001
-                    print(f"[audio] {got} / {name} failed: {e}", flush=True)
+                    print(f"[audio] {got} / {name or 'default'} failed: {e}", flush=True)
         self._start_mixer()
+
+    def _open_default(self, lib):
+        import ctypes
+
+        class Spec(ctypes.Structure):
+            _fields_ = [("freq", ctypes.c_int), ("format", ctypes.c_uint16),
+                        ("channels", ctypes.c_uint8), ("silence", ctypes.c_uint8),
+                        ("samples", ctypes.c_uint16), ("padding", ctypes.c_uint16),
+                        ("size", ctypes.c_uint32), ("callback", ctypes.c_void_p),
+                        ("userdata", ctypes.c_void_p)]
+
+        CB = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint8), ctypes.c_int)
+
+        def cb(_ud, stream, length):
+            try:
+                buf = self.deck.render(length // 8).astype(np.float32).tobytes()
+                ctypes.memmove(stream, buf, min(length, len(buf)))
+            except Exception:  # noqa: BLE001  (nunca dejar basura en el buffer)
+                ctypes.memset(stream, 0, length)
+
+        self._cb = CB(cb)                       # referencia viva: si se pierde, truena
+        want, have = Spec(), Spec()
+        want.freq, want.format, want.channels = SR, 0x8120, 2   # AUDIO_F32LSB, estéreo
+        want.samples = self.chunk
+        want.callback = ctypes.cast(self._cb, ctypes.c_void_p)
+        lib.SDL_OpenAudioDevice.restype = ctypes.c_uint32
+        lib.SDL_OpenAudioDevice.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.POINTER(Spec),
+                                            ctypes.POINTER(Spec), ctypes.c_int]
+        dev = lib.SDL_OpenAudioDevice(None, 0, ctypes.byref(want), ctypes.byref(have), 0)
+        if not dev:
+            print("[audio] default device:", (lib.SDL_GetError() or b"?").decode(), flush=True)
+            return False
+        self._sdl_dev, self._lib = dev, lib
+        lib.SDL_PauseAudioDevice(ctypes.c_uint32(dev), 0)
+        return True
 
     def _start_mixer(self):
         import pygame
@@ -298,6 +344,14 @@ class AudioOut:
 
     def close(self):
         self._run = False
+        if getattr(self, "_sdl_dev", None):
+            try:
+                import ctypes
+                self._lib.SDL_PauseAudioDevice(ctypes.c_uint32(self._sdl_dev), 1)
+                self._lib.SDL_CloseAudioDevice(ctypes.c_uint32(self._sdl_dev))
+            except Exception:  # noqa: BLE001
+                pass
+            self._sdl_dev = None
         if self.dev is not None:
             try:
                 self.dev.pause(1)
