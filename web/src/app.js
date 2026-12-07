@@ -4,7 +4,7 @@
 //  Diseño: el mismo sistema de AcidGen (512×384 lógicos a 2x = 1024×768)
 //  para que la pantalla se pueda portar 1:1 a la Brick.
 // ═══════════════════════════════════════════════════════════════════
-const VERSION = '0.4.3', PHASE = 'alpha';
+const VERSION = '0.5.0', PHASE = 'alpha';
 const LW = 512, LH = 384, S = 2;
 const YEL = '#FEDF08', INK = '#000000', PAPER = '#FFFFFF';
 const F = {
@@ -802,7 +802,7 @@ function drawMusic() {
 }
 
 function drawSettings() {
-  header('Ajustes', 'se guardan solos');
+  header('Ajustes', 'se guardan solos', true);
   const rows = 8, rh = 26, n = SETTINGS.length, first = clamp(st.setSel - 3, 0, n - rows);
   for (let r = 0; r < rows; r++) {
     const i = first + r, s = SETTINGS[i], y = 56 + r * rh, cur = i === st.setSel;
@@ -839,7 +839,7 @@ function drawInfo() {
   footer('SELECT siguiente pantalla   SELECT + START salir (en la Brick)');
 }
 function drawTest() {
-  header('Botones', 'presiona cualquier botón');
+  header('Botones', 'presiona cualquier botón', true);
   txtC(F.HUGE, LW / 2, 84, st.lastRaw || '...', YEL);
   txtC(F.UI, LW / 2, 146, 'En la compu: teclado o control. En la Brick: sus botones.', PAPER, 0.6);
   let x = 40, y = 182;

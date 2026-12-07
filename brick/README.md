@@ -1,7 +1,7 @@
 # MKPLAY para la TrimUI Brick
 
 Un reproductor para DJ en la palma de tu mano. Versión en Python + pygame + numpy para Knulli,
-con el mismo diseño y controles que la web (0.4.3 alpha).
+con el mismo diseño y controles que la web (0.5.0 alpha).
 
 - `mkplay/` va en `/userdata/roms/ports/mkplay/`
 - `MKPLAY.sh` va suelto en `/userdata/roms/ports/`

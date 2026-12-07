@@ -1,0 +1,35 @@
+{
+  "version": 4,
+  "name": "mkplay.zip",
+  "items": [
+    "MKPLAY.sh",
+    "mkplay"
+  ],
+  "items_opt": [],
+  "attr": {
+    "title": "MKPLAY",
+    "porter": [
+      "Monokromo"
+    ],
+    "desc": "Un reproductor para DJ en la palma de tu mano. Un deck con BPM, grid, key en Camelot, key lock, CUE estilo CDJ, 4 hotcues, loops y pitch, todo con los botones de la consola. En consolas con dos sticks, el izquierdo busca y hace zoom y el derecho cambia el pitch y empuja.",
+    "desc_md": "",
+    "inst": "Listo para usar. Copia tus canciones (MP3, FLAC, WAV u OGG) a la carpeta ports/mkplay/music.",
+    "inst_md": "",
+    "genres": [
+      "other"
+    ],
+    "image": null,
+    "rtr": true,
+    "exp": false,
+    "runtime": [
+      "python_3.11"
+    ],
+    "store": [],
+    "availability": "full",
+    "reqs": [],
+    "arch": [
+      "aarch64"
+    ],
+    "min_glibc": ""
+  }
+}

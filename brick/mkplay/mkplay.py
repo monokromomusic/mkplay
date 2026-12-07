@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""MKPLAY 0.4.3 alpha — un reproductor para DJ en la palma de tu mano (TrimUI Brick, Knulli).
+"""MKPLAY 0.5.0 alpha — un reproductor para DJ en la palma de tu mano (TrimUI Brick, Knulli).
 
-Misma pantalla y controles que la versión web 0.4.3: lienzo de 512×384 a 2x
+Misma pantalla y controles que la versión web 0.5.0: lienzo de 512×384 a 2x
 (1024×768), sistema visual de AcidGen. Todo se controla con los botones:
 SELECT mantenido = SHIFT, SELECT tocado = siguiente pantalla, SELECT + START = salir.
 """
@@ -19,10 +19,10 @@ import pygame                 # noqa: E402
 import pygame.gfxdraw         # noqa: E402
 
 import analysis as A          # noqa: E402
-from controls import BUTTONS, Controls, default_path   # noqa: E402
+from controls import BUTTONS, EXTRA, STICKS, Controls, default_path   # noqa: E402
 from engine import SR, AudioOut, Deck                  # noqa: E402
 
-VERSION, PHASE = "0.4.3", "alpha"
+VERSION, PHASE = "0.5.0", "alpha"
 LW, LH, S = 512, 384, 2
 YEL, INK, PAPER = (254, 223, 8), (0, 0, 0), (255, 255, 255)
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -33,8 +33,13 @@ HOT_KEYS = ["A", "B", "X", "Y"]
 DEFAULTS = {
     "pitchRange": 8, "pitchStep": 0.05, "bendAmt": 4, "hotGate": False, "quantize": True,
     "keyStyle": "camelot", "bpmRange": "auto", "timeMode": "restante", "autoCue": True,
-    "music_dir": "/userdata/music", "audio_chunk": 1024,
+    "music_dir": "/userdata/music", "audio_chunk": 1024, "layout": "auto",
 }
+DPAD = ["LEFT", "UP", "RIGHT", "DOWN"]     # con dos sticks, las flechas son los hotcues 1-4
+DPAD_SYM = ["←", "↑", "→", "↓"]
+STICK_STEPS = [("LX", "Stick izquierdo", "muévelo a la derecha →"), ("LY", "Stick izquierdo", "muévelo hacia arriba ↑"),
+               ("RX", "Stick derecho", "muévelo a la derecha →"), ("RY", "Stick derecho", "muévelo hacia arriba ↑"),
+               ("L3", "Stick izquierdo", "apriétalo como botón"), ("R3", "Stick derecho", "apriétalo como botón")]
 sys.setswitchinterval(0.002)   # el hilo de audio pide el GIL seguido
 
 
@@ -60,16 +65,16 @@ class Gfx:
     FONTS = {"UI": ("Rubik-Medium", 11), "UIB": ("Rubik-Bold", 12), "SMALL": ("Rubik-Medium", 9),
              "SMALLB": ("Rubik-Bold", 9), "DISP": ("Righteous", 20), "BIG": ("Righteous", 34),
              "HUGE": ("Righteous", 46), "MEGA": ("Righteous", 64)}
-    SYMS = "⇧◀▶←→↑↓"   # no vienen en las fuentes: se dibujan
+    SYMS = "⇧◀▶←→↑↓↔↕"   # no vienen en las fuentes: se dibujan
 
     def __init__(self, surf):
         self.s = surf
         self.f, self.dy = {}, {}
         for k, (name, size) in self.FONTS.items():
-            fnt = pygame.font.Font(os.path.join(HERE, "assets", name + ".ttf"), size * S)
+            fnt = pygame.font.Font(os.path.join(HERE, "assets", name + ".ttf"), max(6, int(round(size * S))))
             self.f[k] = fnt
             asc, desc = fnt.get_ascent(), fnt.get_descent()
-            self.dy[k] = size * S * asc / (asc - desc) - asc     # 'top' como en el canvas
+            self.dy[k] = fnt.get_height() * asc / (asc - desc) - asc     # 'top' como en el canvas
         self.cache = {}
         face = pygame.image.load(os.path.join(HERE, "assets", "carita.png")).convert_alpha()
         logo = pygame.image.load(os.path.join(HERE, "assets", "logo.png")).convert_alpha()
@@ -160,6 +165,16 @@ class Gfx:
                    (cx - a * 0.45, cy + a), (cx - a * 0.45, cy), (cx - a, cy)]
             q = [(int(px), int(py)) for px, py in pts]
             pygame.draw.polygon(self.s, c, q, max(1, int(sz * 0.09)))
+            return
+        elif ch in "↔↕":   # doble flecha
+            hor = ch == "↔"
+            dx, dy = (1, 0) if hor else (0, 1)
+            pygame.draw.line(self.s, c, (cx - dx * a, cy - dy * a), (cx + dx * a, cy + dy * a), max(1, int(sz * 0.11)))
+            for sg in (1, -1):
+                tx, ty = cx + sg * dx * (a + 2), cy + sg * dy * (a + 2)
+                bx, by = cx + sg * dx * a * 0.35, cy + sg * dy * a * 0.35
+                hx, hy = dy * a * 0.6, dx * a * 0.6
+                pygame.draw.polygon(self.s, c, [(tx, ty), (bx + hx, by + hy), (bx - hx, by - hy)])
             return
         else:   # flechas ← → ↑ ↓
             d = {"←": (-1, 0), "→": (1, 0), "↑": (0, -1), "↓": (0, 1)}[ch]
@@ -252,10 +267,14 @@ class App:
             pass
         if args.music:
             self.cfg["music_dir"] = args.music
-        self.screen = self.open_display(args.fullscreen)
+        self.screen = self.open_display(args.fullscreen, getattr(args, "size", None))
+        global S
+        sw, sh = self.screen.get_size()
+        S = min(sw / LW, sh / LH)
         pygame.mouse.set_visible(False)
         pygame.display.set_caption("MKPLAY " + VERSION)
-        self.canvas = self.screen if self.screen.get_size() == (LW * S, LH * S) else pygame.Surface((LW * S, LH * S))
+        cw, ch = int(round(LW * S)), int(round(LH * S))
+        self.canvas = self.screen if self.screen.get_size() == (cw, ch) else pygame.Surface((cw, ch))
         self.g = Gfx(self.canvas)
         self.clock = pygame.time.Clock()
         self.cache = A.Cache(os.path.join(HERE, "cache.json"))
@@ -266,6 +285,7 @@ class App:
         print("[audio]", self.audio.mode, flush=True)
 
         self.ctl = Controls(default_path())
+        self.ana_t = now()
         print("[input] joysticks:", self.ctl.open_joysticks(), flush=True)
 
         # estado (igual que st en la web)
@@ -290,9 +310,9 @@ class App:
         self.apply_rate()
         threading.Thread(target=self.analyzer, daemon=True).start()
         if self.ctl.joys and not self.ctl.has_mapping():
-            self.open_wizard()
+            self.try_auto_map()
 
-    def open_display(self, fullscreen):
+    def open_display(self, fullscreen, size=None):
         explicit = os.environ.get("SDL_VIDEODRIVER")
         tries = ([explicit] if explicit else []) + [None, "kmsdrm", "mali", "wayland", "x11"]
         last = None
@@ -304,7 +324,8 @@ class App:
             try:
                 pygame.display.init()
                 pygame.font.init()
-                scr = pygame.display.set_mode((0, 0), pygame.FULLSCREEN) if fullscreen else pygame.display.set_mode((LW * S, LH * S))
+                win = tuple(int(v) for v in size.lower().split("x")) if size else (LW * S, LH * S)
+                scr = pygame.display.set_mode((0, 0), pygame.FULLSCREEN) if fullscreen else pygame.display.set_mode(win)
                 got = pygame.display.get_driver()
                 if got in ("offscreen", "dummy") and got != explicit:
                     raise pygame.error(f"solo hay '{got}'")
@@ -565,6 +586,11 @@ class App:
         if not self.playing:
             self.play()
 
+    def hot_delete(self, i):
+        self.pop_btn("h%d" % i)
+        if self.hot[i] is not None:
+            self.hot[i] = None; self.persist_cues(); self.toast(f"Hotcue {i + 1} borrado")
+
     def hot_release(self, i):
         if self.gate == i:
             self.gate = -1; self.pause(); self.seek(self.hot[i])
@@ -664,6 +690,11 @@ class App:
             self.toast("Sigue tocando L2…")
 
     # ── botones ──
+    def sticks(self):
+        """True con dos sticks (R36S): flechas = hotcues, stick izq. = buscar/zoom, stick der. = pitch/bend."""
+        lay = self.cfg.get("layout", "auto")
+        return lay == "sticks" or (lay == "auto" and self.ctl.has_sticks())
+
     def shift(self):
         return "SELECT" in self.held
 
@@ -706,7 +737,10 @@ class App:
             self.cue_release()
         if b in HOT_KEYS and h["shift"]:
             self.hot_release(HOT_KEYS.index(b))
-        if b in ("LEFT", "RIGHT") and not h["shift"]:
+        if self.sticks():
+            if b in DPAD and not h["shift"]:
+                self.hot_release(DPAD.index(b))
+        elif b in ("LEFT", "RIGHT") and not h["shift"]:
             self.bend = 1.0; self.deck.bend = 1.0
 
     def next_screen(self):
@@ -718,6 +752,18 @@ class App:
             self.refresh_lib()
 
     def deck_press(self, b):
+        if self.sticks():
+            if b in DPAD:
+                i = DPAD.index(b)
+                if self.shift():
+                    self.hot_delete(i)
+                else:
+                    self.hot_press(i)
+                return
+            if b == "R3":
+                self.set_pitch(0); self.pop_btn("R2"); self.toast("Pitch a 0"); return
+            if b == "L3":
+                return
         if self.shift():
             if b in HOT_KEYS:
                 self.hot_press(HOT_KEYS.index(b))
@@ -757,7 +803,9 @@ class App:
 
     def hold_tick(self):
         t = now()
-        if self.screen_name == "deck" and self.track and not self.sub:
+        if self.screen_name == "deck" and self.track and not self.sub and self.sticks():
+            self.stick_tick(t)
+        elif self.screen_name == "deck" and self.track and not self.sub:
             for b in ("UP", "DOWN"):
                 h = self.held.get(b)
                 if not h or h["shift"]:
@@ -780,6 +828,7 @@ class App:
                     amt = self.cfg["bendAmt"] / 100 * min(1, 0.4 + age / 700)
                     self.bend = 1 + d * amt
                     self.deck.bend = self.bend
+        if self.screen_name == "deck" and self.track and not self.sub:
             hy = self.held.get("Y")
             if hy and not hy["shift"] and not hy.get("done") and self.playing and t - hy["t"] > 500:
                 hy["done"] = True; self.restart()
@@ -789,11 +838,51 @@ class App:
                 if self.track:
                     self.track["bpmTap"] = None; self.tap_times = []; self.toast("BPM automático")
         if self.screen_name in ("musica", "ajustes"):
+            if self.sticks():   # el stick izquierdo también mueve las listas
+                ly = self.ctl.analog["LY"]
+                if abs(ly) > 0.5 and t - getattr(self, "_ly_t", 0) > (110 if abs(ly) > 0.9 else 220):
+                    self._ly_t = t
+                    (self.lib_press if self.screen_name == "musica" else self.set_press)("UP" if ly > 0 else "DOWN", True)
             for b in ("UP", "DOWN"):
                 h = self.held.get(b)
                 if h and t - h["t"] > 380 and t - h.get("last", 0) > 90:
                     h["last"] = t
                     (self.lib_press if self.screen_name == "musica" else self.set_press)(b, True)
+
+    def stick_tick(self, t):
+        """Dos sticks: izquierdo ↔ buscar, ↕ zoom; derecho ↕ pitch, ↔ empujar (bend)."""
+        a = self.ctl.analog
+        dt = min(0.1, (t - self.ana_t) / 1000)
+        self.ana_t = t
+        lx, ly, rx, ry = a["LX"], a["LY"], a["RX"], a["RY"]
+        # buscar: más lejos el stick, más rápido (hasta 40x)
+        if lx:
+            if t - getattr(self, "_lx_t", 0) > 60:
+                self._lx_t = t
+                self.seek(self.pos_now() + (1 if lx > 0 else -1) * (0.15 + 2.2 * lx * lx))
+            self.held_ana = "LX"
+        # zoom: un empujón = un paso; si lo mantienes, repite
+        if abs(ly) > 0.6:
+            if t - getattr(self, "_zy_t", 0) > 380:
+                self._zy_t = t
+                self.zoom = clamp(self.zoom + (-1 if ly > 0 else 1), 0, len(ZOOMS) - 1)
+                self.toast(f"Zoom {ZOOMS[self.zoom]} s")
+        else:
+            self._zy_t = 0
+        # pitch: la velocidad del cambio depende de qué tanto empujas
+        if ry:
+            self._pacc = getattr(self, "_pacc", 0.0) + ry * abs(ry) * 0.75 * dt * self.cfg["pitchRange"]
+            st = self.cfg["pitchStep"]
+            if abs(self._pacc) >= st:
+                n = int(self._pacc / st)
+                self._pacc -= n * st
+                self.set_pitch(self.pitch + n * st)
+        else:
+            self._pacc = 0.0
+        # bend proporcional, como empujar el plato
+        b = 1 + rx * self.cfg["bendAmt"] / 100 if rx else 1.0
+        if b != self.bend:
+            self.bend = b; self.deck.bend = b
 
     # ── pantalla Música ──
     def lib_press(self, b, rep=False):
@@ -831,6 +920,7 @@ class App:
         ("bpmRange", "Rango de BPM", ["auto", "60-120", "70-140", "80-160", "90-180"], lambda v: "Automático" if v == "auto" else v.replace("-", "–"), "Si una rola sale al doble o a la mitad, elige el rango de tu género. House 80–160, lo-fi y hip-hop 60–120."),
         ("timeMode", "Tiempo", ["restante", "transcurrido"], lambda v: "Restante" if v == "restante" else "Transcurrido", "Qué reloj ves en grande: lo que falta para que acabe la rola o lo que lleva."),
         ("autoCue", "CUE automático", [True, False], lambda v: "Sí" if v else "No", "Al cargar una rola, el CUE se pone en el primer golpe (el primer punto amarillo del grid). INICIO (Y) también regresa ahí."),
+        ("layout", "Controles", ["auto", "brick", "sticks"], lambda v: {"auto": "Automático", "brick": "Botones (Brick)", "sticks": "Dos sticks (R36S)"}[v], "Dos sticks: las flechas son los hotcues, el stick izquierdo busca (↔) y hace zoom (↕), el derecho cambia el pitch (↕) y empuja (↔). Automático elige solo si tu consola tiene sticks."),
         ("_test", "Probar botones", None, None, "Muestra qué botón estás presionando. START para salir."),
         ("_map", "Volver a mapear botones", None, None, "Si un botón no responde o hace otra cosa, vuelve a decirle a MKPLAY cuál es cuál."),
         ("_reset", "Valores de fábrica", None, None, "Regresa todos los ajustes a como venían."),
@@ -877,8 +967,17 @@ class App:
             self.screen_name = "deck"
 
     # ── mapeo de botones ──
+    def try_auto_map(self):
+        m = self.ctl.auto_map()
+        if not m:
+            self.open_wizard(); return
+        print("[input] mapeo automático (SDL):", m, flush=True)
+        self.wiz = {"i": 0, "map": m, "block": time.time() + 0.6, "rest": {}, "check": True,
+                    "steps": [("A", "A", None)]}
+
     def open_wizard(self):
-        self.wiz = {"i": 0, "map": {}, "block": time.time() + 0.6, "rest": {}}
+        steps = [(b, b, None) for b in BUTTONS] + list(STICK_STEPS)
+        self.wiz = {"i": 0, "map": {}, "block": time.time() + 0.6, "rest": {}, "steps": steps}
         for j in self.ctl.joys:
             for a in range(j.get_numaxes()):
                 self.wiz["rest"][a] = round(j.get_axis(a))
@@ -888,16 +987,39 @@ class App:
         if time.time() < w["block"]:
             return
         d = Controls.describe(ev, w["rest"])
-        if d is None or d in w["map"].values():
+        if d is None:
             return
-        w["map"][BUTTONS[w["i"]]] = d
+        if w.get("check"):        # confirmar que la A es la A (algunas consolas vienen cruzadas)
+            m = w["map"]
+            if d == m.get("A"):
+                self.wizard_done("Listo: botones configurados")
+            elif d == m.get("B"):
+                m["A"], m["B"] = m["B"], m["A"]
+                if "X" in m and "Y" in m:
+                    m["X"], m["Y"] = m["Y"], m["X"]
+                self.wizard_done("Listo: botones configurados")
+            return
+        name = w["steps"][w["i"]][0]
+        if w["i"] >= len(BUTTONS) and d == w["map"].get("START"):
+            self.wizard_done("Botones guardados (sin sticks)"); return    # START = no tengo sticks
+        if d in w["map"].values():
+            return
+        if name in STICKS and d[0] != "axis":
+            return
+        if name in EXTRA and d[0] != "button":
+            return
+        w["map"][name] = d
         w["i"] += 1
-        w["block"] = time.time() + 0.35
-        if w["i"] >= len(BUTTONS):
-            self.ctl.map = w["map"]; self.ctl.save()
-            self.ctl.held = {b: False for b in BUTTONS}
-            self.wiz = None
-            self.toast("Botones guardados")
+        w["block"] = time.time() + (0.6 if name in STICKS else 0.35)
+        if w["i"] >= len(w["steps"]):
+            self.wizard_done("Botones y sticks guardados")
+
+    def wizard_done(self, msg):
+        self.ctl.map = self.wiz["map"]; self.ctl.save()
+        self.ctl.held = {b: False for b in BUTTONS + EXTRA}
+        self.ctl.analog = {a: 0.0 for a in STICKS}
+        self.wiz = None
+        self.toast(msg)
 
     # ───────────────────────── dibujo ─────────────────────────
     def pop_scale(self, k):
@@ -973,7 +1095,7 @@ class App:
         if self.bend != 1:
             g.txtR("SMALLB", 500, 54, f"bend {'+' if self.bend > 1 else '−'}{abs(self.bend - 1) * 100:.1f} %", YEL)
         else:
-            g.txtR("SMALL", 500, 54, f"pitch ±{self.cfg['pitchRange']} %", mix(PAPER, 0.55))
+            g.txtR("SMALL", 500, 54, f"pitch ±{self.cfg['pitchRange']} %" + ("   R↕" if self.sticks() else ""), mix(PAPER, 0.55))
         g.txtR("DISP", 500, 64, f"{'+' if self.pitch >= 0 else '−'}{abs(self.pitch):.2f} %", PAPER if self.pitch == 0 else YEL)
         N, fx0, fx1, cy, v = 25, 384, 500, 96, self.pitch / self.cfg["pitchRange"]
         for i in range(N):
@@ -1000,8 +1122,12 @@ class App:
         self.draw_wave(t, p)
         self.draw_overview(t, p)
         self.draw_controls(t)
-        self.footer("SHIFT   A B X Y hotcues   ←→ buscar   ↑↓ zoom   L1 R1 saltar   R2 pitch 0   L2 + letra borra"
-                    if self.shift() else "↑↓ pitch   mantén SELECT = SHIFT   toca SELECT = otra pantalla   SELECT + START salir")
+        if self.sticks():
+            self.footer("SHIFT   flecha = borrar hotcue   L1 R1 saltar   R2 pitch 0"
+                        if self.shift() else "stick izq. ↔ buscar ↕ zoom   stick der. ↕ pitch ↔ empujar   R3 pitch 0")
+        else:
+            self.footer("SHIFT   A B X Y hotcues   ←→ buscar   ↑↓ zoom   L1 R1 saltar   R2 pitch 0   L2 + letra borra"
+                        if self.shift() else "↑↓ pitch   mantén SELECT = SHIFT   toca SELECT = otra pantalla   SELECT + START salir")
 
     def draw_wave(self, t, p):
         g = self.g
@@ -1020,7 +1146,7 @@ class App:
         bps = SR / A.PEAK_BLK
         bl, off = self.beat_len(), self.grid_off()
         # onda en numpy: 1024 columnas reales
-        W, H = LW * S, h * S
+        W, H = int(round(LW * S)), int(round(h * S))
         ta = t0 + np.arange(W) * (win / W)
         ia = np.clip(np.floor(ta * bps).astype(np.int64), 0, len(t["peaks"]) - 1)
         ib = np.clip(np.ceil((ta + win / W) * bps).astype(np.int64), 1, len(t["peaks"]))
@@ -1044,7 +1170,7 @@ class App:
         img[sel_p] = c_play
         img[sel_u] = c_up
         surf = pygame.surfarray.make_surface(img)
-        self.canvas.blit(surf, (0, y0 * S))
+        self.canvas.blit(surf, (0, int(round(y0 * S))))
         # grid: línea suave por compás, punto por beat (desde el primer golpe)
         if bl and t.get("offset") is not None:
             k0 = max(0, math.ceil((t0 - off) / bl))
@@ -1161,8 +1287,13 @@ class App:
         self.chip(cx, 314, "A", False, 0.4 if sh else 1)
         self.chip(px, 314, "START", False)
         # hotcues
+        stk = self.sticks()
+        if stk:
+            dele = sh
         g.txt("SMALLB", 122, 250, "HOT CUE", YEL if sh else mix(PAPER, 0.55))
-        if dele:
+        if dele and stk:
+            g.txt("SMALL", 122 + g.tw("SMALLB", "HOT CUE") + 6, 250, "borrar: toca la flecha", YEL)
+        elif dele:
             g.txt("SMALL", 122 + g.tw("SMALLB", "HOT CUE") + 6, 250, "borrar: toca la letra", YEL)
         for i in range(4):
             x, y, w, h = 122 + i * 50, 262, 44, 38
@@ -1177,7 +1308,7 @@ class App:
                    INK if is_set else mix(PAPER, 0.3))
             if self.gate == i:
                 g.rrect(x - 3, y - 3, w + 6, h + 6, 10, PAPER, width=1)
-            self.chip(x + w / 2, 305, "⇧" + HOT_KEYS[i], sh)
+            self.chip(x + w / 2, 305, DPAD_SYM[i] if stk else "⇧" + HOT_KEYS[i], sh if not stk else False)
         # loop
         ly, lh = 324, 24
         bs = LOOP_SIZES[self.loop_idx]
@@ -1195,6 +1326,12 @@ class App:
         self.button(c1, 262, bw, 24, "INICIO", rk >= 1, "Y", self.pop_scale("Y"), dim=sh, fill=rk)
         self.button(c2, 262, bw, 24, "PITCH 0" if sh else "KEY LOCK", (not sh) and self.keylock, "R2", self.pop_scale("R2"))
         self.button(c1, 292, bw, 24, "REV", self.reverse, "X", self.pop_scale("X"), dim=sh)
+        if stk:
+            self.button(c2, 292, bw, 24, "TAP", bool(t and t.get("bpmTap")), "L2", self.pop_scale("L2"))
+            a = self.ctl.analog
+            self.button(c1, ly, bw, lh, "◀◀ ▶▶", bool(a["LX"]), "L↔")
+            self.button(c2, ly, bw, lh, "BEND", bool(a["RX"]), "R↔")
+            return
         self.button(c2, 292, bw, 24, "BORRAR" if sh else "TAP", dele if sh else bool(t and t.get("bpmTap")), "L2", self.pop_scale("L2"))
         hl, hr = self.held.get("LEFT"), self.held.get("RIGHT")
         bl = bool(hl) and (hl["shift"] if sh else not hl["shift"])
@@ -1253,7 +1390,7 @@ class App:
 
     def draw_settings(self):
         g = self.g
-        self.header("Ajustes", "se guardan solos")
+        self.header("Ajustes", "se guardan solos", no_face=True)
         rows, rh, n = 8, 26, len(self.SETTINGS)
         first = clamp(self.set_sel - 3, 0, n - rows)
         for r in range(rows):
@@ -1295,7 +1432,7 @@ class App:
 
     def draw_test(self):
         g = self.g
-        self.header("Botones", "presiona cualquier botón")
+        self.header("Botones", "presiona cualquier botón", no_face=True)
         g.txtC("HUGE", LW / 2, 84, self.last_raw or "...", YEL)
         x, y = 40, 182
         for b in BUTTONS:
@@ -1310,13 +1447,26 @@ class App:
 
     def draw_wizard(self):
         g = self.g
-        self.header("Botones", "dile a MKPLAY cuál es cuál")
-        i = self.wiz["i"]
-        g.txtC("UI", LW / 2, 96, "Presiona", mix(PAPER, 0.6))
-        g.txtC("HUGE", LW / 2, 112, BUTTONS[i] if i < len(BUTTONS) else "", YEL)
-        g.txtC("SMALL", LW / 2, 180, f"{i + 1} de {len(BUTTONS)}", mix(PAPER, 0.5))
-        for j in range(len(BUTTONS)):
-            g.disc(LW / 2 - (len(BUTTONS) - 1) * 6 + j * 12, 206, 3, YEL if j < i else mix(PAPER, 0.25))
+        self.header("Botones", "dile a MKPLAY cuál es cuál", no_face=True)
+        i, steps = self.wiz["i"], self.wiz["steps"]
+        n = len(steps)
+        key, title, hint = steps[min(i, n - 1)]
+        if self.wiz.get("check"):
+            g.txtC("UI", LW / 2, 96, "Presiona el botón", mix(PAPER, 0.6))
+            g.txtC("HUGE", LW / 2, 112, "A", YEL)
+            g.txtC("UI", LW / 2, 180, "el que dice A en tu consola", mix(PAPER, 0.6))
+            self.footer("Solo una vez")
+            return
+        if hint is None:
+            g.txtC("UI", LW / 2, 96, "Presiona", mix(PAPER, 0.6))
+            g.txtC("HUGE", LW / 2, 112, title, YEL)
+        else:
+            g.txtC("UI", LW / 2, 90, title, mix(PAPER, 0.6))
+            g.txtC("BIG", LW / 2, 112, hint, YEL)
+            g.txtC("UI", LW / 2, 156, "¿Tu consola no tiene sticks? Presiona START", mix(PAPER, 0.6))
+        g.txtC("SMALL", LW / 2, 180, f"{i + 1} de {n}", mix(PAPER, 0.5))
+        for j in range(n):
+            g.disc(LW / 2 - (n - 1) * 6 + j * 12, 206, 3, YEL if j < i else mix(PAPER, 0.25))
         self.footer("Se guarda solo al terminar")
 
     def draw_splash(self):
@@ -1342,7 +1492,8 @@ class App:
         else:
             {"deck": self.draw_deck, "musica": self.draw_music, "ajustes": self.draw_settings, "info": self.draw_info}[self.screen_name]()
         if self.canvas is not self.screen:
-            self.screen.blit(pygame.transform.smoothscale(self.canvas, self.screen.get_size()), (0, 0))
+            sw, sh = self.screen.get_size()
+            self.screen.blit(self.canvas, ((sw - self.canvas.get_width()) // 2, (sh - self.canvas.get_height()) // 2))
         pygame.display.flip()
 
     # ───────────────────────── bucle ─────────────────────────
@@ -1353,12 +1504,12 @@ class App:
             elif ev.type == pygame.JOYDEVICEADDED:
                 print("[input] joysticks:", self.ctl.open_joysticks(), flush=True)
                 if not self.ctl.has_mapping() and not self.wiz:
-                    self.open_wizard()
+                    self.try_auto_map()
             if self.wiz:
                 self.wizard_event(ev)
                 continue
-            if ev.type == pygame.KEYDOWN and ev.key == pygame.K_ESCAPE:
-                self.running = False
+            if ev.type == pygame.KEYDOWN and ev.key == pygame.K_ESCAPE and not self.ctl.joys:
+                self.running = False       # en la consola se sale con SELECT + START
             for name, down in self.ctl.translate(ev):
                 self.press(name) if down else self.release(name)
         if self.deck.ended and self.playing:
@@ -1381,6 +1532,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--fullscreen", action="store_true")
     ap.add_argument("--music")
+    ap.add_argument("--size", help="ventana en la compu, p. ej. 640x480 (como la R36S)")
     App(ap.parse_args()).run()
 
 

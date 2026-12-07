@@ -1,4 +1,4 @@
-# MKPLAY 0.4.3 alpha — TrimUI Brick (Knulli)
+# MKPLAY 0.5.0 alpha — TrimUI Brick (Knulli)
 
 Un reproductor para DJ en la palma de tu mano. Misma pantalla y controles que la versión web:
 lienzo de 512×384 a 2x (1024×768). Python + pygame + numpy.
@@ -53,5 +53,8 @@ Si todavía no hay rolas, la pantalla de Música muestra las dos formas, con la 
 | R2 | Key lock | Pitch a 0 |
 | SELECT (toque) | Siguiente pantalla: Deck → Música → Ajustes → Acerca de | |
 
-En la compu: `python3 mkplay.py --music ~/Music` (flechas, Espacio = A, C = B, V = X, T = Y,
+Con dos sticks (R36S): flechas = hotcues 1-4 (SELECT + flecha borra), stick izquierdo ↔ buscar ↕ zoom,
+stick derecho ↕ pitch ↔ empujar, R3 = pitch 0. Se elige solo, o en Ajustes → Controles.
+
+En la compu: `python3 mkplay.py --music ~/Music` (`--size 640x480` para verla como en la R36S) (flechas, Espacio = A, C = B, V = X, T = Y,
 Q/E = L1/R1, [ ] = L2/R2, Tab = SELECT, Enter = START).

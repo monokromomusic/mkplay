@@ -10,7 +10,7 @@ Un deck completo en la TrimUI Brick, por <a href="https://github.com/monokromomu
 
 <p align="center"><img src="docs/img/deck.png" width="720" alt="MKPLAY en la pantalla de la Brick"></p>
 
-<p align="center"><a href="https://monokromomusic.github.io/mkplay/"><b>▶ Pruébalo en tu navegador</b></a> · versión 0.4.3 alpha</p>
+<p align="center"><a href="https://monokromomusic.github.io/mkplay/"><b>▶ Pruébalo en tu navegador</b></a> · versión 0.5.0 alpha</p>
 
 ---
 
@@ -62,6 +62,24 @@ Cada botón de la pantalla tiene escrita la tecla de la Brick que lo acciona. Ma
 
 También funciona con un control USB o Bluetooth.
 
+### Consolas con dos sticks (R36S y parecidas) · en pruebas
+
+<p align="center"><img src="docs/img/r36s-deck.png" width="480" alt="MKPLAY en 640×480 con controles de dos sticks"></p>
+
+Con dos sticks casi no hace falta el SHIFT:
+
+| Control | Función |
+|---|---|
+| Flechas ← ↑ → ↓ | Hotcues 1-4 (SELECT + flecha = borrar) |
+| Stick izquierdo ↔ | Buscar (más lejos = más rápido) |
+| Stick izquierdo ↕ | Zoom de la onda |
+| Stick derecho ↕ | Pitch (más lejos = más rápido) |
+| Stick derecho ↔ | Pitch bend (empujar) |
+| R3 (apretar el stick derecho) | Pitch a 0 |
+| A, B, X, Y, L1, R1, L2, R2, START | Igual que en la Brick |
+
+La app elige sola el modo si tu consola tiene sticks; también se cambia en Ajustes → Controles.
+
 ## Estructura
 
 ```
@@ -72,7 +90,8 @@ web/         prototipo web
   assets/    fuentes y logo
   test/      pruebas de key lock, BPM/key, grid y de la app en Chrome
   build.py   arma todo en un solo HTML
-brick/       versión para la TrimUI Brick (Python + pygame + numpy), con el mismo diseño que la web
+brick/       versión para consolas (Python + pygame + numpy), con el mismo diseño que la web
+portmaster/  paquete para PortMaster: lanzador, port.json, gameinfo.xml y build.py
 ```
 
 Para armar el HTML: `python3 web/build.py` (escribe `web/dist/` y `docs/index.html`).
@@ -95,6 +114,11 @@ Pruebas: `node web/test/test_deck.js` (key lock), `node web/test/test_analysis.j
 4. Abre `share` → `music` y arrastra tus canciones (MP3, WAV, FLAC, AIFF, M4A, OGG). En MKPLAY, presiona X en Música para actualizar.
 
 Si todavía no hay rolas, la pantalla de Música de MKPLAY muestra las dos formas, con la IP de la Brick.
+
+## Con PortMaster (R36S y otras) · en pruebas
+
+`python3 portmaster/build.py` arma `dist/mkplay.zip` (Python 3.11 de PortMaster + pygame, numpy y miniaudio para ARM64).
+Descomprímelo en la carpeta `ports` de tu consola y pon tus canciones en `ports/mkplay/music`. Sin ffmpeg lee MP3, FLAC, WAV y OGG.
 
 ## Fases
 

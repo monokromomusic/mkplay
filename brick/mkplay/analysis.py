@@ -1,4 +1,4 @@
-"""MKPLAY 0.4.3 — decodificación y análisis (BPM, grid pegado a los golpes, key).
+"""MKPLAY 0.5.0 — decodificación y análisis (BPM, grid pegado a los golpes, key).
 
 Port en numpy del análisis de la versión web (src/analysis.js):
 - BPM: envolvente de ataques (bajos + todo + agudos), espectro de tempo por
@@ -55,13 +55,34 @@ def _decode_wav(path):
     return np.ascontiguousarray(a)
 
 
+def _decode_miniaudio(path):
+    import miniaudio
+    d = miniaudio.decode_file(path, output_format=miniaudio.SampleFormat.SIGNED16, nchannels=2, sample_rate=SR)
+    return np.frombuffer(d.samples, dtype=np.int16).reshape(-1, 2).copy()
+
+
+def _has_miniaudio():
+    try:
+        import miniaudio  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
 def decode(path):
-    """int16 estéreo a 44.1 kHz."""
+    """int16 estéreo a 44.1 kHz. ffmpeg si existe (Knulli); si no, miniaudio (MP3, FLAC, WAV, OGG)."""
     if shutil.which("ffmpeg"):
         return _decode_ffmpeg(path)
-    if path.lower().endswith(".wav"):
+    ext = os.path.splitext(path)[1].lower()
+    if ext in (".mp3", ".flac", ".wav", ".ogg") and _has_miniaudio():
+        try:
+            return _decode_miniaudio(path)
+        except Exception as e:     # noqa: BLE001
+            if ext != ".wav":
+                raise DecodeError(f"no pude leer el archivo: {e}")
+    if ext == ".wav":
         return _decode_wav(path)
-    raise DecodeError("no encuentro ffmpeg")
+    raise DecodeError("este formato necesita ffmpeg (usa MP3, FLAC, WAV u OGG)")
 
 
 def list_music(root):

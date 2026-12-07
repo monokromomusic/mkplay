@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<gameList>
+  <game>
+    <path>./MKPLAY.sh</path>
+    <name>MKPLAY</name>
+    <desc>Un reproductor para DJ en la palma de tu mano. Un deck con BPM, grid, key en Camelot, key lock, CUE estilo CDJ, 4 hotcues, loops y pitch, todo con los botones de la consola.</desc>
+    <releasedate>20261207T000000</releasedate>
+    <developer>Monokromo</developer>
+    <publisher>Monokromo</publisher>
+    <genre>Music</genre>
+    <image>./mkplay/screenshot.jpg</image>
+  </game>
+</gameList>
