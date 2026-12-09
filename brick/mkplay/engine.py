@@ -19,6 +19,7 @@ Cheap enough for a Cortex-A53 in numpy.
 """
 import os
 import threading
+import time
 import numpy as np
 
 SR = 44100
@@ -69,6 +70,15 @@ class Deck:
 
     def position(self):
         return self.pos
+
+    def rewind(self, frames):
+        """Regresa la posición lo que avanzaron `frames` cuadros de salida (cola descartada)."""
+        with self.lock:
+            if self.data is None:
+                return
+            t = self.direction * self.tempo * self.bend
+            self.pos = float(min(max(self.pos - frames * t, 0.0), self.n - 1))
+            self._gen += 1
 
     # ── audio thread ───────────────────────────────────────────
     @staticmethod
@@ -223,9 +233,11 @@ class AudioOut:
     """SDL2 callback output (pygame._sdl2.audio). Falls back to a
     pygame.mixer queue if the SDL2 audio API is not available."""
 
-    def __init__(self, deck, chunk=1024):
+    def __init__(self, deck, chunk=1024, ahead=4):
         self.deck = deck
         self.chunk = chunk
+        self.ahead = ahead
+        self.queued = 0
         self.dev = None
         self.mode = None
         self._run = False
@@ -289,20 +301,13 @@ class AudioOut:
                         ("size", ctypes.c_uint32), ("callback", ctypes.c_void_p),
                         ("userdata", ctypes.c_void_p)]
 
-        CB = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint8), ctypes.c_int)
-
-        def cb(_ud, stream, length):
-            try:
-                buf = self.deck.render(length // 8).astype(np.float32).tobytes()
-                ctypes.memmove(stream, buf, min(length, len(buf)))
-            except Exception:  # noqa: BLE001  (nunca dejar basura en el buffer)
-                ctypes.memset(stream, 0, length)
-
-        self._cb = CB(cb)                       # referencia viva: si se pierde, truena
+        # Modo cola: el hilo de audio de SDL (en C) toma el sonido de su propia cola, sin
+        # pasar por Python. Un hilo de Python la mantiene llena unos ms adelante; si la
+        # pantalla o una carga detienen a Python un momento, la cola cubre el hueco.
         want, have = Spec(), Spec()
         want.freq, want.format, want.channels = SR, 0x8120, 2   # AUDIO_F32LSB, estéreo
         want.samples = self.chunk
-        want.callback = ctypes.cast(self._cb, ctypes.c_void_p)
+        want.callback = None
         lib.SDL_OpenAudioDevice.restype = ctypes.c_uint32
         lib.SDL_OpenAudioDevice.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.POINTER(Spec),
                                             ctypes.POINTER(Spec), ctypes.c_int]
@@ -311,8 +316,63 @@ class AudioOut:
             print("[audio] default device:", (lib.SDL_GetError() or b"?").decode(), flush=True)
             return False
         self._sdl_dev, self._lib = dev, lib
+        lib.SDL_QueueAudio.argtypes = [ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32]
+        lib.SDL_QueueAudio.restype = ctypes.c_int
+        lib.SDL_GetQueuedAudioSize.argtypes = [ctypes.c_uint32]
+        lib.SDL_GetQueuedAudioSize.restype = ctypes.c_uint32
+        lib.SDL_ClearQueuedAudio.argtypes = [ctypes.c_uint32]
+        self.queue_mode = True
+        self.underruns = 0
+        self._run = True
+        threading.Thread(target=self._pump, daemon=True).start()
         lib.SDL_PauseAudioDevice(ctypes.c_uint32(dev), 0)
         return True
+
+    def _pump(self):
+        """Mantiene la cola de SDL con ~AHEAD bloques. Un seek/pausa vacía la cola al instante."""
+        lib, dev, d = self._lib, self._sdl_dev, self.deck
+        blk = self.chunk
+        target = blk * self.ahead
+        gen, playing = d._gen, d.playing
+        state = (d.loop, d.keylock, d.direction)
+        last_log = time.time()
+        while self._run and self._sdl_dev:
+            if d._gen != gen or d.playing != playing:
+                gen, playing = d._gen, d.playing
+                lib.SDL_ClearQueuedAudio(dev)
+                self.queued = 0
+            elif (d.loop, d.keylock, d.direction) != state:
+                # loop, key lock o reversa: lo que ya estaba en la cola se descarta y el deck
+                # regresa a lo que se está oyendo, para que el cambio suene al instante
+                q = lib.SDL_GetQueuedAudioSize(dev) // 8
+                lib.SDL_ClearQueuedAudio(dev)
+                self.queued = 0
+                d.rewind(q)
+                gen = d._gen
+            state = (d.loop, d.keylock, d.direction)
+            q = lib.SDL_GetQueuedAudioSize(dev) // 8
+            if q == 0 and playing and self.queued > 0:
+                self.underruns += 1           # la cola se vació mientras sonaba: hueco real
+            self.queued = q
+            if q < target:
+                buf = d.render(blk)
+                if d._gen != gen:            # hubo seek mientras se generaba: se tira
+                    continue
+                b = np.ascontiguousarray(buf, np.float32)
+                lib.SDL_QueueAudio(dev, b.ctypes.data, b.nbytes)
+            else:
+                time.sleep(blk / SR / 4)
+            if time.time() - last_log > 30:
+                last_log = time.time()
+                if self.underruns:
+                    print(f"[audio] huecos en los últimos 30 s: {self.underruns}", flush=True)
+                    self.underruns = 0
+
+    def delay_frames(self):
+        """Cuadros que ya salieron del deck pero todavía no se oyen."""
+        if getattr(self, "queue_mode", False):
+            return getattr(self, "queued", 0) + self.chunk
+        return self.chunk
 
     def _start_mixer(self):
         import pygame

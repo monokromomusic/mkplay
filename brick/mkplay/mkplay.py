@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""MKPLAY 0.5.1 alpha — un reproductor para DJ en la palma de tu mano (TrimUI Brick, Knulli).
+"""MKPLAY 0.5.2 alpha — un reproductor para DJ en la palma de tu mano (TrimUI Brick, Knulli).
 
 Misma pantalla y controles que la versión web 0.5.0: lienzo de 512×384 a 2x
 (1024×768), sistema visual de AcidGen. Todo se controla con los botones:
@@ -9,6 +9,7 @@ import argparse
 import json
 import math
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -23,7 +24,7 @@ import analysis as A          # noqa: E402
 from controls import BUTTONS, EXTRA, STICKS, Controls, default_path   # noqa: E402
 from engine import SR, AudioOut, Deck                  # noqa: E402
 
-VERSION, PHASE = "0.5.1", "alpha"
+VERSION, PHASE = "0.5.2", "alpha"
 LW, LH, S = 512, 384, 2
 YEL, INK, PAPER = (254, 223, 8), (0, 0, 0), (255, 255, 255)
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -34,7 +35,7 @@ HOT_KEYS = ["A", "B", "X", "Y"]
 DEFAULTS = {
     "pitchRange": 8, "pitchStep": 0.05, "bendAmt": 4, "hotGate": False, "quantize": True,
     "keyStyle": "camelot", "bpmRange": "auto", "timeMode": "restante", "autoCue": True,
-    "music_dir": "/userdata/music", "audio_chunk": 1024, "layout": "auto", "tagKey": True,
+    "music_dir": "/userdata/music", "audio_chunk": 1024, "layout": "auto", "tagKey": True, "anaPlaying": False,
 }
 DPAD = ["LEFT", "UP", "RIGHT", "DOWN"]     # con dos sticks, las flechas son los hotcues 1-4
 DPAD_SYM = ["←", "↑", "→", "↓"]
@@ -364,7 +365,7 @@ class App:
             return 0.0
         p = self.deck.pos / SR
         if self.deck.playing:
-            p -= self.chunk / SR * self.speed()
+            p -= self.audio.delay_frames() / SR * self.speed()
         return clamp(p, 0.0, self.track["dur"])
 
     def bpm_base(self):
@@ -569,7 +570,24 @@ class App:
                 self.seek(self.cue)
         self.apply_rate()
 
+    def gate_worker(self):
+        """Mientras suena, el análisis de las demás rolas se detiene (vuelve al pausar).
+        La rola cargada sí se analiza aunque esté sonando."""
+        wp = getattr(self, "_wp", None)
+        if wp is None or wp.poll() is not None:
+            return
+        cur = next((x for x in self.lib if x.get("busy")), None)
+        mine = self.track is not None and cur is self.track["item"]
+        stop = self.playing and not self.cfg.get("anaPlaying") and not mine
+        if stop != getattr(self, "_wstop", False):
+            try:
+                os.kill(wp.pid, signal.SIGSTOP if stop else signal.SIGCONT)
+                self._wstop = stop
+            except OSError:
+                pass
+
     def poll_load(self):
+        self.gate_worker()
         self.poll_analysis()
         if not self.pending:
             return
@@ -979,6 +997,7 @@ class App:
         ("autoCue", "CUE automático", [True, False], lambda v: "Sí" if v else "No", "Al cargar una rola, el CUE se pone en el primer golpe (el primer punto amarillo del grid). INICIO (Y) también regresa ahí."),
         ("layout", "Controles", ["auto", "brick", "sticks"], lambda v: {"auto": "Automático", "brick": "Botones (Brick)", "sticks": "Dos sticks (R36S)"}[v], "Dos sticks: las flechas son los hotcues, el stick izquierdo busca (↔) y hace zoom (↕), el derecho cambia el pitch (↕) y empuja (↔). Automático elige solo si tu consola tiene sticks."),
         ("tagKey", "Key", [True, False], lambda v: "De la etiqueta" if v else "Del análisis", "De la etiqueta: si tu rola ya trae la key de Mixed In Key, Beatport o rekordbox, se usa esa. Si no trae, MKPLAY la calcula."),
+        ("anaPlaying", "Analizar mientras suena", [False, True], lambda v: "Sí" if v else "No", "No: mientras suena una rola, el análisis de las demás espera (el audio va más seguro). Sí: sigue analizando, termina antes pero usa más la consola."),
         ("_rescan", "Analizar todo otra vez", None, None, "Vuelve a sacar BPM, grid y key de todas tus rolas. Tus CUE puestos a mano y tus hotcues se quedan."),
         ("_test", "Probar botones", None, None, "Muestra qué botón estás presionando. START para salir."),
         ("_map", "Volver a mapear botones", None, None, "Si un botón no responde o hace otra cosa, vuelve a decirle a MKPLAY cuál es cuál."),
@@ -1593,6 +1612,10 @@ class App:
         self.audio.close()
         wp = getattr(self, "_wp", None)
         if wp and wp.poll() is None:
+            try:
+                os.kill(wp.pid, signal.SIGCONT)
+            except OSError:
+                pass
             wp.terminate()
         pygame.quit()
 
