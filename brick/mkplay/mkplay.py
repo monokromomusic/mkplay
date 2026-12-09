@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""MKPLAY 0.5.0 alpha — un reproductor para DJ en la palma de tu mano (TrimUI Brick, Knulli).
+"""MKPLAY 0.5.1 alpha — un reproductor para DJ en la palma de tu mano (TrimUI Brick, Knulli).
 
 Misma pantalla y controles que la versión web 0.5.0: lienzo de 512×384 a 2x
 (1024×768), sistema visual de AcidGen. Todo se controla con los botones:
@@ -9,6 +9,7 @@ import argparse
 import json
 import math
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -22,7 +23,7 @@ import analysis as A          # noqa: E402
 from controls import BUTTONS, EXTRA, STICKS, Controls, default_path   # noqa: E402
 from engine import SR, AudioOut, Deck                  # noqa: E402
 
-VERSION, PHASE = "0.5.0", "alpha"
+VERSION, PHASE = "0.5.1", "alpha"
 LW, LH, S = 512, 384, 2
 YEL, INK, PAPER = (254, 223, 8), (0, 0, 0), (255, 255, 255)
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -33,7 +34,7 @@ HOT_KEYS = ["A", "B", "X", "Y"]
 DEFAULTS = {
     "pitchRange": 8, "pitchStep": 0.05, "bendAmt": 4, "hotGate": False, "quantize": True,
     "keyStyle": "camelot", "bpmRange": "auto", "timeMode": "restante", "autoCue": True,
-    "music_dir": "/userdata/music", "audio_chunk": 1024, "layout": "auto",
+    "music_dir": "/userdata/music", "audio_chunk": 1024, "layout": "auto", "tagKey": True,
 }
 DPAD = ["LEFT", "UP", "RIGHT", "DOWN"]     # con dos sticks, las flechas son los hotcues 1-4
 DPAD_SYM = ["←", "↑", "→", "↓"]
@@ -463,31 +464,73 @@ class App:
                 it = {"path": p, "artist": artist, "title": title}
                 c = self.cache.get(p)
                 if c.get("av") == A.ANALYSIS_V:
-                    it.update(bpm=c.get("bpm"), key=c.get("key"), offset=c.get("offset"), analyzed=True)
+                    it.update(bpm=c.get("bpm"), key=self.pick_key(c), offset=c.get("offset"), analyzed=True)
             lib.append(it)
         self.lib = lib
         self.lib_sel = clamp(self.lib_sel, 0, max(0, len(lib) - 1))
 
+    def pick_key(self, c):
+        """Key de la etiqueta del archivo (Mixed In Key, Beatport, rekordbox…) si existe y así está en Ajustes."""
+        kt = c.get("key_tag")
+        return kt if self.cfg.get("tagKey", True) and kt is not None else c.get("key")
+
+    def apply_key_source(self):
+        for it in self.lib:
+            c = self.cache.get(it["path"])
+            if c.get("av") == A.ANALYSIS_V:
+                it["key"] = self.pick_key(c)
+        if self.track:
+            self.track["key"] = self.track["item"].get("key")
+
+    def _worker_proc(self):
+        p = getattr(self, "_wp", None)
+        if p is None or p.poll() is not None:
+            env = dict(os.environ, OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1", MKL_NUM_THREADS="1")
+            p = self._wp = subprocess.Popen([sys.executable, "-u", os.path.join(HERE, "analysis.py"), "--worker"],
+                                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env, bufsize=1)
+        return p
+
     def analyzer(self):
-        """Analiza en segundo plano las rolas que todavía no tienen BPM y key."""
+        """Analiza en segundo plano (en otro proceso, prioridad baja) las rolas sin BPM ni key.
+        Primero la rola cargada, luego las demás en orden."""
         while self.running:
-            it = next((x for x in self.lib if not x.get("analyzed") and not x.get("failed")), None)
-            if not it or self.loading:
-                time.sleep(0.5)
+            pr = getattr(self, "prio", None)
+            it = pr if pr is not None and not pr.get("analyzed") and not pr.get("failed") else \
+                next((x for x in self.lib if not x.get("analyzed") and not x.get("failed")), None)
+            self.prio = None if it is pr else pr
+            if not it:
+                time.sleep(0.4)
                 continue
             it["busy"] = True
             try:
-                d = A.decode(it["path"])
-                r = A.analyze(d)
-                del d
-                it.update(bpm=r.get("bpm"), key=r.get("key"), offset=r.get("offset"), analyzed=True)
+                p = self._worker_proc()
+                p.stdin.write(it["path"] + "\n"); p.stdin.flush()
+                line = p.stdout.readline()
+                r = json.loads(line) if line else {"ok": False, "err": "el análisis se cerró"}
+                if not r.get("ok"):
+                    raise RuntimeError(r.get("err"))
+                r = {k: v for k, v in r.items() if k not in ("ok", "path")}
                 self.cache.put(it["path"], **r)
+                key = self.pick_key(r)
+                it.update(bpm=r.get("bpm"), key=key, offset=r.get("offset"), analyzed=True)
                 if self.track and self.track["item"] is it:
-                    self.track.update(bpm=r.get("bpm"), key=r.get("key"), offset=r.get("offset"), analyzing=False)
+                    self.pending_an = r
             except Exception as e:  # noqa: BLE001
                 print("[analysis]", it["path"], e, flush=True)
                 it["failed"] = True
             it["busy"] = False
+
+    def rescan(self, items):
+        """Vuelve a analizar (BPM, grid, key). El CUE puesto a mano y los hotcues se quedan."""
+        for it in items:
+            c = self.cache.get(it["path"])
+            if c:
+                c.pop("av", None)
+            it.update(analyzed=False, failed=False)
+        self.cache.save()
+        if self.track and self.track["item"] in items:
+            self.track["analyzing"] = True
+            self.prio = self.track["item"]
 
     def load(self, it):
         if self.loading:
@@ -503,17 +546,31 @@ class App:
             try:
                 d = A.decode(it["path"])
                 pk, ov, first = A.peaks(d)
-                r = None
                 if not it.get("analyzed"):
-                    r = A.analyze(d)
-                self.pending = ("ok", it, d, pk, ov, first, r)
+                    self.prio = it          # el análisis va en otro proceso: primero esta
+                self.pending = ("ok", it, d, pk, ov, first, None)
             except Exception as e:  # noqa: BLE001
                 print("[load]", e, flush=True)
                 self.pending = ("error",)
 
         threading.Thread(target=job, daemon=True).start()
 
+    def poll_analysis(self):
+        """Llegó el análisis de la rola que está cargada: BPM, grid, key y CUE automático."""
+        r, self.pending_an = getattr(self, "pending_an", None), None
+        if not r or not self.track:
+            return
+        it = self.track["item"]
+        self.track.update(bpm=it.get("bpm"), key=it.get("key"), offset=it.get("offset"), analyzing=False)
+        if self.cfg["autoCue"] and not self.cue_manual and it.get("offset") is not None:
+            at_cue = abs(self.pos_now() - self.cue) < 0.05
+            self.cue = max(0.0, it["offset"])
+            if at_cue and not self.playing:
+                self.seek(self.cue)
+        self.apply_rate()
+
     def poll_load(self):
+        self.poll_analysis()
         if not self.pending:
             return
         p, self.pending = self.pending, None
@@ -522,9 +579,6 @@ class App:
             self.toast("No pude leer ese archivo")
             return
         _, it, d, pk, ov, first, r = p
-        if r:
-            it.update(bpm=r.get("bpm"), key=r.get("key"), offset=r.get("offset"), analyzed=True)
-            self.cache.put(it["path"], **r)
         meta = self.cache.get(it["path"])
         self.deck.load(d)
         self.deck.direction = -1 if self.reverse else 1
@@ -901,6 +955,9 @@ class App:
             self.screen_name = "deck"; return
         if b == "X":
             self.refresh_lib(); self.toast("Lista actualizada"); return
+        if b == "Y" and n:
+            it = self.lib[self.lib_sel]
+            self.rescan([it]); self.toast("Analizando otra vez: " + self.g.fit("UI", it["title"] or "rola", 200)); return
         if not n or b != "A":
             return
         it = self.lib[self.lib_sel]
@@ -921,6 +978,8 @@ class App:
         ("timeMode", "Tiempo", ["restante", "transcurrido"], lambda v: "Restante" if v == "restante" else "Transcurrido", "Qué reloj ves en grande: lo que falta para que acabe la rola o lo que lleva."),
         ("autoCue", "CUE automático", [True, False], lambda v: "Sí" if v else "No", "Al cargar una rola, el CUE se pone en el primer golpe (el primer punto amarillo del grid). INICIO (Y) también regresa ahí."),
         ("layout", "Controles", ["auto", "brick", "sticks"], lambda v: {"auto": "Automático", "brick": "Botones (Brick)", "sticks": "Dos sticks (R36S)"}[v], "Dos sticks: las flechas son los hotcues, el stick izquierdo busca (↔) y hace zoom (↕), el derecho cambia el pitch (↕) y empuja (↔). Automático elige solo si tu consola tiene sticks."),
+        ("tagKey", "Key", [True, False], lambda v: "De la etiqueta" if v else "Del análisis", "De la etiqueta: si tu rola ya trae la key de Mixed In Key, Beatport o rekordbox, se usa esa. Si no trae, MKPLAY la calcula."),
+        ("_rescan", "Analizar todo otra vez", None, None, "Vuelve a sacar BPM, grid y key de todas tus rolas. Tus CUE puestos a mano y tus hotcues se quedan."),
         ("_test", "Probar botones", None, None, "Muestra qué botón estás presionando. START para salir."),
         ("_map", "Volver a mapear botones", None, None, "Si un botón no responde o hace otra cosa, vuelve a decirle a MKPLAY cuál es cuál."),
         ("_reset", "Valores de fábrica", None, None, "Regresa todos los ajustes a como venían."),
@@ -944,6 +1003,11 @@ class App:
                 self.sub = "test"
             elif k == "_map":
                 self.open_wizard()
+            elif k == "_rescan":
+                if not (self.confirm and self.confirm[0] == "rescan" and now() - self.confirm[1] < 2500):
+                    self.confirm = ("rescan", now()); self.toast("A otra vez para analizar todo"); return
+                self.confirm = None
+                self.rescan(list(self.lib)); self.toast(f"Analizando {len(self.lib)} rolas en segundo plano")
             elif k == "_reset":
                 if not (self.confirm and self.confirm[0] == "reset" and now() - self.confirm[1] < 2500):
                     self.confirm = ("reset", now()); self.toast("A otra vez para confirmar"); return
@@ -959,6 +1023,8 @@ class App:
             self.save_cfg()
             if k == "pitchRange":
                 self.set_pitch(self.pitch)
+            if k == "tagKey":
+                self.apply_key_source()
 
     def info_press(self, b):
         if b == "Y":
@@ -1386,7 +1452,7 @@ class App:
             g.txtC("UIB", 412, y + 6, bt, mix(PAPER, 1 if cur else 0.7, bgc))
             kt = self.key_text(it["key"]) if it.get("key") is not None else ("···" if it.get("busy") else "–")
             g.txtC("UIB", 470, y + 6, kt, YEL if cur else mix(PAPER, 0.7))
-        self.footer("A cargar   X actualizar lista   B volver   ↑↓ elegir")
+        self.footer("A cargar   X actualizar lista   Y analizar otra vez   B volver")
 
     def draw_settings(self):
         g = self.g
@@ -1525,6 +1591,9 @@ class App:
             self.step()
             self.clock.tick(30)
         self.audio.close()
+        wp = getattr(self, "_wp", None)
+        if wp and wp.poll() is None:
+            wp.terminate()
         pygame.quit()
 
 
