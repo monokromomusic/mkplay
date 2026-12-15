@@ -1,4 +1,4 @@
-# MKPLAY 0.5.2 alpha — TrimUI Brick (Knulli)
+# MKPLAY 0.5.3 alpha — TrimUI Brick (Knulli)
 
 Un reproductor para DJ en la palma de tu mano. Misma pantalla y controles que la versión web:
 lienzo de 512×384 a 2x (1024×768). Python + pygame + numpy.
@@ -14,7 +14,7 @@ lienzo de 512×384 a 2x (1024×768). Python + pygame + numpy.
 | `libs/` | numpy para Python 3.12 ARM64 (Knulli no lo trae) |
 | `../MKPLAY.sh` | Launcher; va suelto en `ports/` |
 
-En Música, **Y** vuelve a analizar la rola elegida; en Ajustes está **Analizar todo otra vez** y **Key** (de la etiqueta del archivo o del análisis). El análisis corre en un proceso aparte con prioridad baja y, mientras suena una rola, espera (Ajustes → Analizar mientras suena). El audio se prepara unos ms adelante en la cola de SDL, así una pausa de Python no lo traba.
+En Música, **Y** vuelve a analizar la rola elegida; en Ajustes está **Analizar todo otra vez** y **Key** (del análisis, o de la etiqueta del archivo si la trae). El análisis corre en un proceso aparte con prioridad baja y, mientras suena una rola, espera (Ajustes → Analizar mientras suena). El audio se prepara unos ms adelante en la cola de SDL, así una pausa de Python no lo traba.
 
 Se crean solos: `config.json` (ajustes), `cache.json` (BPM, key, CUE y hotcues de cada rola), `mkplay.log`.
 
