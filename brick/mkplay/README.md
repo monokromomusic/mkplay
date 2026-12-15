@@ -1,4 +1,4 @@
-# MKPLAY 0.5.3 alpha — TrimUI Brick (Knulli)
+# MKPLAY 0.5.4 alpha — TrimUI Brick (Knulli)
 
 Un reproductor para DJ en la palma de tu mano. Misma pantalla y controles que la versión web:
 lienzo de 512×384 a 2x (1024×768). Python + pygame + numpy.

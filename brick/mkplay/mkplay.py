@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""MKPLAY 0.5.3 alpha — un reproductor para DJ en la palma de tu mano (TrimUI Brick, Knulli).
+"""MKPLAY 0.5.4 alpha — un reproductor para DJ en la palma de tu mano (TrimUI Brick, Knulli).
 
 Misma pantalla y controles que la versión web 0.5.0: lienzo de 512×384 a 2x
 (1024×768), sistema visual de AcidGen. Todo se controla con los botones:
@@ -24,7 +24,7 @@ import analysis as A          # noqa: E402
 from controls import BUTTONS, EXTRA, STICKS, Controls, default_path   # noqa: E402
 from engine import SR, AudioOut, Deck                  # noqa: E402
 
-VERSION, PHASE = "0.5.3", "alpha"
+VERSION, PHASE = "0.5.4", "alpha"
 LW, LH, S = 512, 384, 2
 YEL, INK, PAPER = (254, 223, 8), (0, 0, 0), (255, 255, 255)
 HERE = os.path.dirname(os.path.abspath(__file__))

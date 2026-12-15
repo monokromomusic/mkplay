@@ -1,4 +1,4 @@
-"""MKPLAY 0.5.1 — decodificación y análisis (BPM, grid pegado a los golpes, key).
+"""MKPLAY 0.5.4 — decodificación y análisis (BPM, grid pegado a los golpes, key).
 
 Port en numpy del análisis de la versión web (src/analysis.js):
 - BPM: envolvente de ataques (bajos + todo + agudos), espectro de tempo por
@@ -22,7 +22,7 @@ import numpy as np
 
 SR = 44100
 AUDIO_EXT = (".mp3", ".wav", ".flac", ".ogg", ".m4a", ".aac", ".aif", ".aiff", ".opus")
-ANALYSIS_V = 5
+ANALYSIS_V = 6
 PEAK_BLK = 64                 # muestras por punto de la onda
 ENV_BLK = 22                  # envolvente para el grid: ~0.5 ms
 ENV_RATE = SR / ENV_BLK
@@ -418,7 +418,7 @@ def _median_freq(S, L=17, step=128):
 
 def detect_key(x, sr):
     """Key: espectro sin los golpes (lo que dura = armonía), afinación, croma y perfiles
-    Krumhansl + Temperley, con una pequeña preferencia por menor (casi todo el house)."""
+    Krumhansl + Temperley, con preferencia por menor (casi todo el house; afinado contra Serato y rekordbox)."""
     N, hop = 8192, 4096
     nfr = (len(x) - N) // hop + 1
     if nfr < 8:
@@ -459,7 +459,7 @@ def detect_key(x, sr):
     scores = []
     for t in range(12):
         scores.append((_pearson(ch, KK_MAJ, t) + _pearson(ch, TP_MAJ, t), t))
-        scores.append((_pearson(ch, KK_MIN, t) + _pearson(ch, TP_MIN, t) + 0.1, t + 12))
+        scores.append((_pearson(ch, KK_MIN, t) + _pearson(ch, TP_MIN, t) + 0.3, t + 12))
     scores.sort(reverse=True)
     return {"key": scores[0][1], "tuning_cents": int(round(tuning * 100))}
 
